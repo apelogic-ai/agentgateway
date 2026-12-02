@@ -2,16 +2,19 @@ name: Upstream sync
 
 # Once a day, when upstream (agentgateway/agentgateway) has new commits on main, opens a pull request that merges
 # them into this fork. A real merge (two parents) keeps upstream's history, so the next sync starts from it.
-# - Conflicts only in lockfiles (Cargo.lock, go.sum, package-lock.json) take upstream's side: upstream's
-#   dependency versions win, which also retires local patches upstream now covers.
-# - Any other conflict stops: nothing is resolved silently. The run fails and comments on the tracking issue.
-# - The pull request lists the local patches (the cve-fix flow's "local-patch:" lines) the merge retired and the
-#   ones that stay local.
-# - Nothing new upstream, or a sync pull request already open for the same upstream commit: it says nothing.
+# - Any conflict stops the sync, lockfiles included: nothing is resolved automatically, because taking upstream's
+#   side could undo a local security fix or drop a dependency of this fork's own work. While blocked, one open
+#   issue labelled `upstream-sync` says which upstream commit and which files conflict; the run updates its body
+#   (no comments) and closes it once a sync pull request opens.
+# - The pull request lists the local patches (the cve-fix flow's "local-patch:" lines) the merge retired, because
+#   the merged tree now uses upstream's version, and the ones that stay local.
+# - Nothing new upstream, a sync pull request already open for the same upstream commit, or a block that hasn't
+#   changed: it says nothing.
 # Merge the pull request with a merge commit, not a squash: a squash drops upstream's history.
 #
-# The token is a short-lived installation token of the pilot GitHub App, so the pull request runs CI (one opened
-# with GITHUB_TOKEN would not). Secrets: UPSTREAM_SYNC_APP_CLIENT_ID and UPSTREAM_SYNC_APP_PRIVATE_KEY.
+# The token is a short-lived installation token of the pilot GitHub App for this repository only, so the pull
+# request runs CI (one opened with GITHUB_TOKEN would not). It needs workflows: write because upstream merges
+# change .github/workflows. Secrets: UPSTREAM_SYNC_APP_CLIENT_ID and UPSTREAM_SYNC_APP_PRIVATE_KEY.
 
 on:
   schedule:
@@ -27,7 +30,7 @@ concurrency:
 env:
   UPSTREAM_REPOSITORY: agentgateway/agentgateway
   UPSTREAM_BRANCH: main
-  TRACKING_ISSUE: apelogic-ai/steward-run#147
+  BLOCKED_LABEL: upstream-sync
 
 jobs:
   sync:
@@ -44,7 +47,7 @@ jobs:
           client-id: ${{ secrets.UPSTREAM_SYNC_APP_CLIENT_ID }}
           private-key: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY }}
           owner: apelogic-ai
-          repositories: agentgateway,steward-run
+          repositories: agentgateway
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
@@ -77,12 +80,11 @@ jobs:
           fi
 
       - name: Merge upstream
+        id: merge
         if: steps.upstream.outputs.merge == 'true'
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BRANCH: ${{ steps.upstream.outputs.branch }}
           UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           git config user.name "upstream-sync[bot]"
@@ -90,33 +92,56 @@ jobs:
           git switch -c "$BRANCH"
           message="Merge upstream ${UPSTREAM_REPOSITORY} ${UPSTREAM_BRANCH} (${UPSTREAM_SHA:0:12})"
           if git merge --no-ff --no-edit -m "$message" "$UPSTREAM_SHA"; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          conflicted="$(git diff --name-only --diff-filter=U)"
-          others="$(printf '%s\n' "$conflicted" | grep -Ev '(^|/)(Cargo\.lock|go\.sum|package-lock\.json)$' || true)"
-          if [ -n "$others" ]; then
-            git merge --abort
-            body="$(printf 'The upstream sync stopped: merging %s (%s) conflicts outside lockfiles, and nothing is resolved automatically. Merge it by hand.\n\nConflicting files:\n%s\n\nRun: %s' \
-              "$UPSTREAM_REPOSITORY" "${UPSTREAM_SHA:0:12}" "$(printf '%s\n' "$others" | sed 's/^/- /')" "$RUN_URL")"
-            gh issue comment "${TRACKING_ISSUE#*#}" --repo "${TRACKING_ISSUE%#*}" --body "$body"
-            echo "::error::Upstream merge conflicts outside lockfiles: $(printf '%s\n' "$others" | tr '\n' ' ')"
-            exit 1
+          # Any conflict, lockfiles included, stops the sync: nothing is resolved automatically.
+          git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+          git merge --abort
+          echo "merged=false" >> "$GITHUB_OUTPUT"
+          echo "Merging upstream ${UPSTREAM_SHA:0:12} conflicts in $(wc -l < "$RUNNER_TEMP/conflicts.txt") files; see the ${BLOCKED_LABEL} issue."
+
+      # While blocked, one open issue holds the state. Its body changes only when the upstream commit or the files do;
+      # no comments, so a block that lasts days makes no daily noise.
+      - name: Record the block
+        if: steps.merge.outputs.merged == 'false'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            printf 'The daily upstream sync is blocked: merging %s %s at %s conflicts, and nothing is resolved automatically.\n\n' \
+              "$UPSTREAM_REPOSITORY" "$UPSTREAM_BRANCH" "${UPSTREAM_SHA:0:12}"
+            printf 'Merge upstream into main by hand, with a merge commit. This issue closes when a sync pull request opens.\n\n'
+            printf 'Conflicting files:\n'
+            sed 's/^/- /' "$RUNNER_TEMP/conflicts.txt"
+            printf '\nLast checked by %s\n' "$RUN_URL"
+          } > "$RUNNER_TEMP/blocked.md"
+          gh label create "$BLOCKED_LABEL" --repo "$GITHUB_REPOSITORY" --color d93f0b \
+            --description "The daily upstream sync is blocked" 2>/dev/null || true
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$BLOCKED_LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -z "$issue" ]; then
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$BLOCKED_LABEL" \
+              --title "Upstream sync is blocked by merge conflicts" --body-file "$RUNNER_TEMP/blocked.md"
+            exit 0
           fi
-          # Only lockfiles conflict: upstream's dependency versions win.
-          printf '%s\n' "$conflicted" | while IFS= read -r file; do
-            git checkout --theirs -- "$file"
-            git add -- "$file"
-          done
-          git commit --no-edit
+          # The run link changes every day; only the upstream commit and the files decide whether to edit.
+          current="$(gh issue view "$issue" --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -v '^Last checked by ' || true)"
+          wanted="$(grep -v '^Last checked by ' "$RUNNER_TEMP/blocked.md" || true)"
+          if [ "$current" != "$wanted" ]; then
+            gh issue edit "$issue" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/blocked.md"
+          fi
 
       - name: Install Node
-        if: steps.upstream.outputs.merge == 'true'
+        if: steps.merge.outputs.merged == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24.21.0
 
       - name: Open the sync pull request
-        if: steps.upstream.outputs.merge == 'true'
+        if: steps.merge.outputs.merged == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BRANCH: ${{ steps.upstream.outputs.branch }}
@@ -130,9 +155,14 @@ jobs:
           {
             printf 'Merges %s commits from %s %s up to %s.\n\n' "$commits" "$UPSTREAM_REPOSITORY" "$UPSTREAM_BRANCH" "${UPSTREAM_SHA:0:12}"
             printf 'Merge this with a **merge commit**, not a squash: a squash drops upstream history, and the next sync conflicts again.\n\n'
-            printf 'Tracking: %s\n\n' "$TRACKING_ISSUE"
             cat "$RUNNER_TEMP/patches.md"
           } > "$RUNNER_TEMP/body.md"
           git push origin "$BRANCH"
-          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
-            --title "Merge upstream ${UPSTREAM_REPOSITORY} (${UPSTREAM_SHA:0:12})" --body-file "$RUNNER_TEMP/body.md"
+          pr="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "Merge upstream ${UPSTREAM_REPOSITORY} (${UPSTREAM_SHA:0:12})" --body-file "$RUNNER_TEMP/body.md")"
+          # A sync pull request is open, so the block is over: close its issue without a comment.
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$BLOCKED_LABEL" --state open --limit 1 --json number --jq '.[0].number // empty')"
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --reason completed
+            echo "Closed the ${BLOCKED_LABEL} issue #$issue: $pr is open."
+          fi
