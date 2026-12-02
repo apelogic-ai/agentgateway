@@ -1,0 +1,60 @@
+name: Security scan
+
+# Scans this fork's dependencies (Cargo.lock with deny.toml, the Go modules, ui/package-lock.json) with the shared
+# workflow in apelogic-ai/steward-run and keeps one issue per advisory and package, labelled `security`.
+# The plan job runs for pull requests and other refs with a read-only token and only prints the plan; the sync
+# job, the only one that can write issues, runs only on main. Both run only in this repository, so copies of
+# this workflow elsewhere do nothing. Pass the same steward-run commit in `uses:` and `scan-ref`.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+# Runs that change issues never overlap, so a push and the schedule can't both open the same issue.
+concurrency:
+  group: security-scan-${{ github.event_name == 'pull_request' && github.ref || 'sync' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'apelogic-ai/agentgateway'
+      && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
+    permissions:
+      contents: read
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@d7f8c79b727e8f66e80534b71e9d6b6875d2d804
+    with:
+      repository: apelogic-ai/agentgateway
+      mode: plan
+      scan-ref: d7f8c79b727e8f66e80534b71e9d6b6875d2d804
+      cargo-manifests: Cargo.toml
+      npm-lockfiles: ui/package-lock.json
+      go-modules: |
+        go.mod
+        api/go.mod
+        tools/go.mod
+
+  sync:
+    if: >-
+      github.repository == 'apelogic-ai/agentgateway'
+      && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      issues: write
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@d7f8c79b727e8f66e80534b71e9d6b6875d2d804
+    with:
+      repository: apelogic-ai/agentgateway
+      mode: sync
+      scan-ref: d7f8c79b727e8f66e80534b71e9d6b6875d2d804
+      cargo-manifests: Cargo.toml
+      npm-lockfiles: ui/package-lock.json
+      go-modules: |
+        go.mod
+        api/go.mod
+        tools/go.mod
