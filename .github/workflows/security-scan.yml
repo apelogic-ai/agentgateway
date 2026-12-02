@@ -5,6 +5,7 @@ name: Security scan
 # The plan job runs for pull requests and other refs with a read-only token and only prints the plan; the sync
 # job, the only one that can write issues, runs only on main. Both run only in this repository, so copies of
 # this workflow elsewhere do nothing. Pass the same steward-run commit in `uses:` and `scan-ref`.
+# api/ is scanned through the root module (go.mod replaces it with ./api); its own go.mod doesn't build alone.
 
 on:
   push:
@@ -37,7 +38,6 @@ jobs:
       npm-lockfiles: ui/package-lock.json
       go-modules: |
         go.mod
-        api/go.mod
         tools/go.mod
 
   sync:
@@ -56,5 +56,4 @@ jobs:
       npm-lockfiles: ui/package-lock.json
       go-modules: |
         go.mod
-        api/go.mod
         tools/go.mod
