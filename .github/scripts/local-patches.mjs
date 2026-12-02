@@ -1,4 +1,4 @@
-// Reports the fork's local dependency patches after an upstream merge. The cve-fix flow marks a fix upstream
+// Reports the fork's local dependency patches after an upstream merge. The upstream-cve-fix flow marks a fix upstream
 // doesn't have with a "local-patch: <advisory> <package> <version>; ..." line in its pull request description.
 // A patch is retired when the merged tree uses upstream's versions of the package: the merge took upstream's
 // version, so nothing local is left. Otherwise it stays local and is listed as such.

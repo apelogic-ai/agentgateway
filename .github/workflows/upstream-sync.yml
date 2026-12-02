@@ -6,7 +6,7 @@ name: Upstream sync
 #   side could undo a local security fix or drop a dependency of this fork's own work. While blocked, one open
 #   issue labelled `upstream-sync` says which upstream commit and which files conflict; the run updates its body
 #   (no comments) and closes it once a sync pull request opens.
-# - The pull request lists the local patches (the cve-fix flow's "local-patch:" lines) the merge retired, because
+# - The pull request lists the local patches (the upstream-cve-fix flow's "local-patch:" lines) the merge retired, because
 #   the merged tree now uses upstream's version, and the ones that stay local.
 # - Nothing new upstream, a sync pull request already open for the same upstream commit, or a block that hasn't
 #   changed: it says nothing.
