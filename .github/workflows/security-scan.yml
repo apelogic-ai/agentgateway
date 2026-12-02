@@ -1,6 +1,6 @@
 name: Security scan
 
-# Scans this fork's dependencies (Cargo.lock with deny.toml, the Go modules, ui/package-lock.json) with the shared
+# Scans this fork's dependencies (Cargo.lock with deny.toml, the Go modules, ui/pnpm-lock.yaml) with the shared
 # workflow in apelogic-ai/steward-run and keeps one issue per advisory and package, labelled `security`.
 # The plan job runs for pull requests and other refs with a read-only token and only prints the plan; the sync
 # job, the only one that can write issues, runs only on main. Both run only in this repository, so copies of
@@ -29,13 +29,14 @@ jobs:
       && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
     permissions:
       contents: read
-    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@acba85422090dc33aee4659a73fd9ce731faa71d
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@7d696499553f4de2ebce5505f96cfc62562d90cf
     with:
       repository: apelogic-ai/agentgateway
       mode: plan
-      scan-ref: acba85422090dc33aee4659a73fd9ce731faa71d
+      scan-ref: 7d696499553f4de2ebce5505f96cfc62562d90cf
       cargo-manifests: Cargo.toml
-      npm-lockfiles: ui/package-lock.json
+      pnpm-lockfiles: ui/pnpm-lock.yaml
+      pnpm-version: "11.20.0"
       go-modules: |
         go.mod
         tools/go.mod
@@ -47,13 +48,14 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@acba85422090dc33aee4659a73fd9ce731faa71d
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@7d696499553f4de2ebce5505f96cfc62562d90cf
     with:
       repository: apelogic-ai/agentgateway
       mode: sync
-      scan-ref: acba85422090dc33aee4659a73fd9ce731faa71d
+      scan-ref: 7d696499553f4de2ebce5505f96cfc62562d90cf
       cargo-manifests: Cargo.toml
-      npm-lockfiles: ui/package-lock.json
+      pnpm-lockfiles: ui/pnpm-lock.yaml
+      pnpm-version: "11.20.0"
       go-modules: |
         go.mod
         tools/go.mod
