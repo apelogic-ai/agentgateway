@@ -29,11 +29,11 @@ jobs:
       && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
     permissions:
       contents: read
-    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@7d696499553f4de2ebce5505f96cfc62562d90cf
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@6262ca857fc4d1b570ab719a9d80ad39933a6da0
     with:
       repository: apelogic-ai/agentgateway
       mode: plan
-      scan-ref: 7d696499553f4de2ebce5505f96cfc62562d90cf
+      scan-ref: 6262ca857fc4d1b570ab719a9d80ad39933a6da0
       cargo-manifests: Cargo.toml
       pnpm-lockfiles: ui/pnpm-lock.yaml
       pnpm-version: "11.20.0"
@@ -48,11 +48,11 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@7d696499553f4de2ebce5505f96cfc62562d90cf
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@6262ca857fc4d1b570ab719a9d80ad39933a6da0
     with:
       repository: apelogic-ai/agentgateway
       mode: sync
-      scan-ref: 7d696499553f4de2ebce5505f96cfc62562d90cf
+      scan-ref: 6262ca857fc4d1b570ab719a9d80ad39933a6da0
       cargo-manifests: Cargo.toml
       pnpm-lockfiles: ui/pnpm-lock.yaml
       pnpm-version: "11.20.0"
