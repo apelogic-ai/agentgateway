@@ -23,6 +23,7 @@ fn test_resource_manager() -> crate::resource_manager::ResourceManager {
 		&crate::client::Config {
 			resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
 			resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+			max_ttl: None,
 		},
 		None,
 		crate::BackendConfig::default(),
@@ -176,27 +177,11 @@ fn test_deserialize_rejects_empty_allowed_algorithms() {
 	let json = r#"{
 		"providers": [{
 			"issuer": "https://issuer.example.com",
-			"audiences": ["https://gateway.example.com/mcp"],
 			"jwks": { "url": "https://issuer.example.com/.well-known/jwks.json" },
 			"allowedAlgorithms": []
 		}]
 	}"#;
 	assert!(serde_json::from_str::<LocalJwtConfig>(json).is_err());
-}
-
-// Deserialization: the old key name "validationOptions" is rejected
-#[test]
-fn test_deserialize_rejects_old_validation_options_key() {
-	let json = r#"{
-		"issuer": "https://example.com",
-		"jwks": { "url": "https://example.com/.well-known/jwks.json" },
-		"validationOptions": { "requiredClaims": [] }
-	}"#;
-	let result = serde_json::from_str::<LocalJwtConfig>(json);
-	assert!(
-		result.is_err(),
-		"old key 'validationOptions' should be rejected by deny_unknown_fields"
-	);
 }
 
 fn inline_test_jwks() -> FileInlineOrRemote {
@@ -219,7 +204,7 @@ fn inline_test_jwks() -> FileInlineOrRemote {
 fn unavailable_provider() -> ProviderConfig {
 	ProviderConfig {
 		issuer: "https://unavailable.example.com".into(),
-		audiences: Some(vec!["mcp-gateway".into()]),
+		audiences: Some(vec!["gateway".into()]),
 		jwks: FileInlineOrRemote::Remote {
 			url: "https://unavailable.example.com/.well-known/jwks.json"
 				.parse()
@@ -236,11 +221,12 @@ async fn test_multi_provider_jwks_failure_preserves_healthy_provider() {
 	let config = LocalJwtConfig::Multi {
 		mode: Mode::Strict,
 		location: bearer_location(),
+		preserve_token: false,
 		providers: vec![
 			unavailable_provider(),
 			ProviderConfig {
 				issuer: "https://healthy.example.com".into(),
-				audiences: Some(vec!["mcp-gateway".into()]),
+				audiences: Some(vec!["gateway".into()]),
 				jwks: inline_test_jwks(),
 				allowed_algorithms: vec![JWTAlgorithm::Es256],
 				introspection: None,
@@ -263,6 +249,7 @@ async fn test_multi_provider_all_jwks_failures_remain_fail_closed() {
 	let config = LocalJwtConfig::Multi {
 		mode: Mode::Strict,
 		location: bearer_location(),
+		preserve_token: false,
 		providers: vec![unavailable_provider()],
 	};
 
@@ -279,57 +266,12 @@ async fn test_multi_provider_all_jwks_failures_remain_fail_closed() {
 }
 
 #[tokio::test]
-async fn test_unknown_key_requests_one_rate_limited_remote_refresh() {
-	let manager = test_resource_manager();
-	let resources = crate::resource_manager::ResourceFetcher::managed(manager.clone());
-	let resource = crate::resource_manager::ResourceRef::Http {
-		url: "https://issuer.example.com/.well-known/jwks.json"
-			.parse()
-			.unwrap(),
-		kind: crate::resource_manager::ResourceKind::Jwks,
-	};
-	manager.retain_resources(HashSet::from([resource.clone()]));
-
-	let mut provider = Provider::from_jwks_with_policy(
-		match inline_test_jwks() {
-			FileInlineOrRemote::Inline(jwks) => serde_json::from_str(&jwks).unwrap(),
-			_ => unreachable!(),
-		},
-		"https://issuer.example.com".into(),
-		Some(vec!["mcp-gateway".into()]),
-		vec![JWTAlgorithm::Es256],
-		None,
-		JWTValidationOptions::default(),
-	)
-	.unwrap();
-	provider.jwks_refresh = Some(JwksRefresh {
-		resources: resources.clone(),
-		resource: resource.clone(),
-	});
-	let jwt = Jwt::from_providers(vec![provider], Mode::Strict, bearer_location());
-	let mut request = request_with_bearer(&build_unsigned_token(
-		"rotated-key",
-		"https://issuer.example.com",
-		"mcp-gateway",
-		u64::MAX,
-	));
-
-	assert!(matches!(
-		jwt.apply(None, &mut request).await,
-		Err(TokenError::UnknownKeyId(key_id)) if key_id == "rotated-key"
-	));
-	assert!(
-		!resources.request_refresh(resource),
-		"the authentication attempt should consume the current refresh allowance"
-	);
-}
-
-#[tokio::test]
 async fn test_single_provider_jwks_failure_remains_fail_fast() {
 	let provider = unavailable_provider();
 	let config = LocalJwtConfig::Single {
 		mode: Mode::Strict,
 		location: bearer_location(),
+		preserve_token: false,
 		issuer: provider.issuer,
 		audiences: provider.audiences,
 		jwks: provider.jwks,
@@ -341,6 +283,21 @@ async fn test_single_provider_jwks_failure_remains_fail_fast() {
 		.await;
 
 	assert!(matches!(result, Err(JwkError::JwkLoadError(_))));
+}
+
+// Deserialization: the old key name "validationOptions" is rejected
+#[test]
+fn test_deserialize_rejects_old_validation_options_key() {
+	let json = r#"{
+		"issuer": "https://example.com",
+		"jwks": { "url": "https://example.com/.well-known/jwks.json" },
+		"validationOptions": { "requiredClaims": [] }
+	}"#;
+	let result = serde_json::from_str::<LocalJwtConfig>(json);
+	assert!(
+		result.is_err(),
+		"old key 'validationOptions' should be rejected by deny_unknown_fields"
+	);
 }
 
 #[test]
@@ -361,12 +318,10 @@ pub fn test_azure_jwks() {
 			"issuer": "https://login.microsoftonline.com/{tenantid}/v2.0"
 	}]});
 	let jwks = serde_json::from_value(azure_ad).unwrap();
-	let p = Provider::from_jwks_with_policy(
+	let p = Provider::from_jwks(
 		jwks,
 		"https://login.microsoftonline.com/test/v2.0".to_string(),
 		Some(vec!["test-aud".to_string()]),
-		vec![JWTAlgorithm::Rs256],
-		None,
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
@@ -386,18 +341,16 @@ pub fn test_basic_jwks() {
 				"kid": "XhO06x8JjWH1wwkWkyeEUxsooGEWoEdidEpwyd_hmuI",
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
 	let jwks = serde_json::from_value(azure_ad).unwrap();
-	let p = Provider::from_jwks_with_policy(
+	let p = Provider::from_jwks(
 		jwks,
 		"https://example.com".to_string(),
 		Some(vec!["test-aud".to_string()]),
-		vec![JWTAlgorithm::Es256],
-		None,
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
@@ -422,12 +375,10 @@ pub fn test_ed25519_jwks() {
 		]
 	});
 	let jwks = serde_json::from_value(jwks).unwrap();
-	let p = Provider::from_jwks_with_policy(
+	let p = Provider::from_jwks(
 		jwks,
 		"https://example.com".to_string(),
 		Some(vec!["test-aud".to_string()]),
-		vec![JWTAlgorithm::EdDsa],
-		None,
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
@@ -440,6 +391,7 @@ pub fn test_ed25519_jwks() {
 
 #[test]
 pub fn test_ed25519_jwt_validation() {
+	crate::crypto::jwt::init();
 	// Test fixture from jsonwebtoken 10.3.0 tests/eddsa/private_ed25519_key.pk8.
 	const ED25519_PRIVATE_KEY: &[u8] = &[
 		0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -461,12 +413,10 @@ pub fn test_ed25519_jwt_validation() {
 	let jwks = serde_json::from_value(jwks).unwrap();
 	let issuer = "https://example.com";
 	let aud = "test-aud";
-	let provider = Provider::from_jwks_with_policy(
+	let provider = Provider::from_jwks(
 		jwks,
 		issuer.to_string(),
 		Some(vec![aud.to_string()]),
-		vec![JWTAlgorithm::EdDsa],
-		None,
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
@@ -474,6 +424,7 @@ pub fn test_ed25519_jwt_validation() {
 		mode: Mode::Strict,
 		providers: vec![provider],
 		location: bearer_location(),
+		preserve_token: false,
 	};
 	let now = std::time::SystemTime::now()
 		.duration_since(std::time::UNIX_EPOCH)
@@ -502,6 +453,41 @@ pub fn test_ed25519_jwt_validation() {
 }
 
 #[test]
+pub fn test_rsa_1024_signature_rejected() {
+	const TOKEN: &str = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InJzYTEwMjQifQ.eyJpc3MiOiJodHRwczovL2V4YW1wbGUuY29tIiwic3ViIjoidGVzdC11c2VyIiwiZXhwIjo0MTAyNDQ0ODAwfQ.eV3t3npxnzI_eLLkiIadDiGgsj1CcBokvmWaHzzrj9UTIEbtr4weuX4IkZNZV_tUkI_dJE0ZSBZS2J4LReStjmLhCiJGXxNDiCkRYaKcB_zF6sctmM-KZz70jF6aDSmkH78qG6WFD-Wa25eDZnWHYtMfAkybsi1XOeCIe-RAhzE";
+	let jwks = json!({
+		"keys": [
+			{
+				"use": "sig",
+				"kty": "RSA",
+				"kid": "rsa1024",
+				"alg": "RS256",
+				"e": "AQAB",
+				"n": "wehkfEkAGfXNrM6yzcCdToPi6ocUKxSOidNJtZrqy6heBI_Euf3XtN_6r0zvJMHW-YN8wxS68c8jTF1r3BwZf258uOpzI2YFElSUPrYiImi1lErxh42hrw_bkzyqByyRgvNwZHz5qtGlk4lq-sqEWFJ80xZsk0yLsbNYUrBpNk8"
+			}
+		]
+	});
+	crate::crypto::jwt::init();
+	let provider = Provider::from_jwks(
+		serde_json::from_value(jwks).unwrap(),
+		"https://example.com".to_string(),
+		None,
+		JWTValidationOptions::default(),
+	)
+	.unwrap();
+	let jwt = Jwt {
+		mode: Mode::Strict,
+		providers: vec![provider],
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	assert!(matches!(
+		jwt.validate_claims(TOKEN),
+		Err(TokenError::Invalid(_))
+	));
+}
+
+#[test]
 pub fn test_okp_non_ed25519_curve_rejected() {
 	let jwks = json!({
 		"keys": [
@@ -515,18 +501,22 @@ pub fn test_okp_non_ed25519_curve_rejected() {
 		]
 	});
 	let jwks = serde_json::from_value(jwks).unwrap();
-	let result = Provider::from_jwks_with_policy(
+	let result = Provider::from_jwks(
 		jwks,
 		"https://example.com".to_string(),
 		Some(vec!["test-aud".to_string()]),
-		vec![JWTAlgorithm::EdDsa],
-		None,
 		JWTValidationOptions::default(),
 	);
 	assert!(matches!(result, Err(JwkError::UnsupportedCurve { .. })));
 }
 
 fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str) {
+	setup_test_jwt_with_required_claims(JWTValidationOptions::default().required_claims)
+}
+
+fn setup_test_jwt_with_required_claims(
+	required_claims: HashSet<String>,
+) -> (Jwt, &'static str, &'static str, &'static str) {
 	let jwks = json!({
 		"keys": [
 			{
@@ -535,8 +525,8 @@ fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str) {
 				"kid": "XhO06x8JjWH1wwkWkyeEUxsooGEWoEdidEpwyd_hmuI",
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -546,40 +536,25 @@ fn setup_test_jwt() -> (Jwt, &'static str, &'static str, &'static str) {
 	let allowed_aud = "allowed-aud";
 	let kid = "XhO06x8JjWH1wwkWkyeEUxsooGEWoEdidEpwyd_hmuI";
 
-	let mut provider = Provider::from_jwks_with_policy(
+	let provider = Provider::from_jwks(
 		jwks,
 		issuer.to_string(),
 		Some(vec![allowed_aud.to_string()]),
-		vec![JWTAlgorithm::Es256],
-		None,
-		JWTValidationOptions::default(),
+		JWTValidationOptions { required_claims },
 	)
 	.unwrap();
-	// Test-only: allow synthetic tokens without a real signature
-	#[allow(deprecated)]
-	{
-		provider
-			.keys
-			.get_mut(kid)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
 
 	(
 		Jwt {
 			mode: Mode::Strict,
 			providers: vec![provider],
 			location: bearer_location(),
+			preserve_token: false,
 		},
 		kid,
 		issuer,
 		allowed_aud,
 	)
-}
-
-fn build_unsigned_token(kid: &str, iss: &str, aud: &str, exp: u64) -> String {
-	build_unsigned_token_with_algorithm(kid, iss, aud, exp, "ES256")
 }
 
 fn build_unsigned_token_with_algorithm(
@@ -593,260 +568,56 @@ fn build_unsigned_token_with_algorithm(
 	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 	let header = json!({ "alg": algorithm, "kid": kid });
 	let payload = json!({ "iss": iss, "aud": aud, "exp": exp });
-	let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-	let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
-	let s = URL_SAFE_NO_PAD.encode(b"sig");
-	format!("{h}.{p}.{s}")
+	let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+	let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+	let signature = URL_SAFE_NO_PAD.encode(b"signature");
+	format!("{header}.{payload}.{signature}")
 }
 
 #[test]
 fn test_jwt_rejects_algorithm_outside_provider_allowlist() {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
-	let (jwt, kid, issuer, audience) = setup_test_jwt();
+	let jwks = match inline_test_jwks() {
+		FileInlineOrRemote::Inline(jwks) => serde_json::from_str(&jwks).unwrap(),
+		_ => unreachable!(),
+	};
+	let provider = Provider::from_jwks_with_policy(
+		jwks,
+		"https://issuer.example.com".into(),
+		Some(vec!["gateway".into()]),
+		vec![JWTAlgorithm::Es256],
+		None,
+		JWTValidationOptions::default(),
+	)
+	.unwrap();
+	let jwt = Jwt::from_providers(vec![provider], Mode::Strict, bearer_location(), false);
 	let exp = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap()
 		.as_secs()
 		+ 600;
-	let token = build_unsigned_token_with_algorithm(kid, issuer, audience, exp, "EdDSA");
-	let result = jwt.validate_claims(&token);
-	assert!(matches!(result, Err(TokenError::Invalid(_))));
-}
-
-fn build_unsigned_token_without_kid(iss: &str, aud: &str, exp: u64) -> String {
-	use base64::Engine as _;
-	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-	let header = json!({ "alg": "ES256" });
-	let payload = json!({ "iss": iss, "aud": aud, "exp": exp });
-	let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-	let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
-	let s = URL_SAFE_NO_PAD.encode(b"sig");
-	format!("{h}.{p}.{s}")
-}
-
-// Validate specific rejection reasons for tokens: audience, issuer, expiry, missing kid, unknown kid
-#[test]
-pub fn test_jwt_rejections_table() {
-	use std::time::{SystemTime, UNIX_EPOCH};
-
-	use jsonwebtoken::errors::ErrorKind;
-
-	let (jwt, kid, issuer, allowed_aud) = setup_test_jwt();
-	let now = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap()
-		.as_secs();
-
-	#[derive(Copy, Clone)]
-	enum Expected {
-		Aud,
-		Iss,
-		Exp,
-	}
-	let cases = [
-		(
-			"aud_mismatch",
-			issuer,
-			"wrong-aud",
-			now + 600,
-			Expected::Aud,
-		),
-		(
-			"iss_mismatch",
-			"https://wrong.example.com",
-			allowed_aud,
-			now + 600,
-			Expected::Iss,
-		),
-		("expired", issuer, allowed_aud, now - 100_000, Expected::Exp),
-	];
-
-	for (name, iss, aud, exp, expected) in cases {
-		let token = build_unsigned_token(kid, iss, aud, exp);
-		let res = jwt.validate_claims(&token);
-		match res {
-			Err(TokenError::Invalid(e)) => match expected {
-				Expected::Aud => assert!(matches!(e.kind(), ErrorKind::InvalidAudience), "{name}"),
-				Expected::Iss => assert!(matches!(e.kind(), ErrorKind::InvalidIssuer), "{name}"),
-				Expected::Exp => assert!(matches!(e.kind(), ErrorKind::ExpiredSignature), "{name}"),
-			},
-			other => panic!("{name}: expected Invalid(..), got {:?}", other),
-		}
-	}
-
-	// MissingKeyId: token header without kid
-	let token_no_kid = build_unsigned_token_without_kid(issuer, allowed_aud, now + 600);
-	let res = jwt.validate_claims(&token_no_kid);
-	assert!(matches!(res, Err(TokenError::MissingKeyId)));
-
-	// UnknownKeyId: kid not found among providers
-	let token_unknown_kid = build_unsigned_token("non-existent-kid", issuer, allowed_aud, now + 600);
-	let res = jwt.validate_claims(&token_unknown_kid);
-	assert!(matches!(res, Err(TokenError::UnknownKeyId(_))));
-}
-
-// Strict mode: reject requests that are missing the Authorization header
-#[tokio::test]
-pub async fn test_apply_strict_missing_token() {
-	// Build a Strict-mode Jwt with no providers (not needed for missing-token path)
-	let jwt = super::Jwt {
-		mode: super::Mode::Strict,
-		providers: vec![],
-		location: bearer_location(),
-	};
-
-	// Minimal Request without Authorization header
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-
-	// Minimal RequestLog
-	let mut req_log = make_min_req_log();
-
-	let res = jwt.apply(Some(&mut req_log), &mut req).await;
-	assert!(matches!(res, Err(super::TokenError::Missing)));
-}
-
-// Permissive mode: allow requests without a token and do not attach claims
-#[tokio::test]
-pub async fn test_apply_permissive_no_token_ok() {
-	let base = setup_test_jwt().0;
-	let jwt = Jwt {
-		mode: Mode::Permissive,
-		providers: base.providers.clone(),
-		location: bearer_location(),
-	};
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-	let mut log = make_min_req_log();
-	let res = jwt.apply(Some(&mut log), &mut req).await;
-	assert!(res.is_ok());
-	assert!(req.extensions().get::<super::Claims>().is_none());
-}
-
-// Permissive mode: invalid token does not fail the request and keeps the header
-#[tokio::test]
-pub async fn test_apply_permissive_invalid_token_ok_and_keeps_header() {
-	let (base, kid, issuer, allowed_aud) = setup_test_jwt();
-	let jwt = Jwt {
-		mode: Mode::Permissive,
-		providers: base.providers.clone(),
-		location: bearer_location(),
-	};
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-	req.headers_mut().insert(
-		crate::http::header::AUTHORIZATION,
-		crate::http::HeaderValue::from_static("Bearer invalid-token"),
+	let token = build_unsigned_token_with_algorithm(
+		"healthy-key",
+		"https://issuer.example.com",
+		"gateway",
+		exp,
+		"EdDSA",
 	);
-	let mut log = make_min_req_log();
-	let res = jwt.apply(Some(&mut log), &mut req).await;
-	assert!(res.is_ok());
-	// Header should remain present on failure in permissive mode
-	assert!(
-		req
-			.headers()
-			.get(crate::http::header::AUTHORIZATION)
-			.is_some()
-	);
-	assert!(req.extensions().get::<super::Claims>().is_none());
-	let _ = (kid, issuer, allowed_aud); // silence unused
+
+	assert!(matches!(
+		jwt.validate_claims(&token),
+		Err(TokenError::Invalid(_))
+	));
 }
 
-// Permissive mode: valid token attaches claims and removes the Authorization header
-#[tokio::test]
-pub async fn test_apply_permissive_valid_token_inserts_claims_and_removes_header() {
-	use std::time::{SystemTime, UNIX_EPOCH};
-	let (base, kid, issuer, allowed_aud) = setup_test_jwt();
-	let jwt = Jwt {
-		mode: Mode::Permissive,
-		providers: base.providers.clone(),
-		location: bearer_location(),
-	};
-	let now = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap()
-		.as_secs();
-	let token = build_unsigned_token(kid, issuer, allowed_aud, now + 600);
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-	req.headers_mut().insert(
+fn request_with_bearer(token: &str) -> crate::http::Request {
+	let mut request = crate::http::Request::new(crate::http::Body::empty());
+	request.headers_mut().insert(
 		crate::http::header::AUTHORIZATION,
 		crate::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
 	);
-	let mut log = make_min_req_log();
-	let res = jwt.apply(Some(&mut log), &mut req).await;
-	assert!(res.is_ok());
-	assert!(
-		req
-			.headers()
-			.get(crate::http::header::AUTHORIZATION)
-			.is_none()
-	);
-	assert!(req.extensions().get::<super::Claims>().is_some());
-}
-
-// Optional mode: allow requests without a token and do not attach claims
-#[tokio::test]
-pub async fn test_apply_optional_no_token_ok() {
-	let base = setup_test_jwt().0;
-	let jwt = Jwt {
-		mode: Mode::Optional,
-		providers: base.providers.clone(),
-		location: bearer_location(),
-	};
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-	let mut log = make_min_req_log();
-	let res = jwt.apply(Some(&mut log), &mut req).await;
-	assert!(res.is_ok());
-	assert!(req.extensions().get::<super::Claims>().is_none());
-}
-
-// Optional mode: if a token is present but invalid, return an error
-#[tokio::test]
-pub async fn test_apply_optional_invalid_token_err() {
-	let base = setup_test_jwt().0;
-	let jwt = Jwt {
-		mode: Mode::Optional,
-		providers: base.providers.clone(),
-		location: bearer_location(),
-	};
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-	req.headers_mut().insert(
-		crate::http::header::AUTHORIZATION,
-		crate::http::HeaderValue::from_static("Bearer invalid-token"),
-	);
-	let mut log = make_min_req_log();
-	let res = jwt.apply(Some(&mut log), &mut req).await;
-	assert!(matches!(res, Err(TokenError::InvalidHeader(_))));
-}
-
-// Optional mode: valid token attaches claims and removes the Authorization header
-#[tokio::test]
-pub async fn test_apply_optional_valid_token_inserts_claims_and_removes_header() {
-	use std::time::{SystemTime, UNIX_EPOCH};
-	let (base, kid, issuer, allowed_aud) = setup_test_jwt();
-	let jwt = Jwt {
-		mode: Mode::Optional,
-		providers: base.providers.clone(),
-		location: bearer_location(),
-	};
-	let now = SystemTime::now()
-		.duration_since(UNIX_EPOCH)
-		.unwrap()
-		.as_secs();
-	let token = build_unsigned_token(kid, issuer, allowed_aud, now + 600);
-	let mut req = crate::http::Request::new(crate::http::Body::empty());
-	req.headers_mut().insert(
-		crate::http::header::AUTHORIZATION,
-		crate::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-	);
-	let mut log = make_min_req_log();
-	let res = jwt.apply(Some(&mut log), &mut req).await;
-	assert!(res.is_ok());
-	assert!(
-		req
-			.headers()
-			.get(crate::http::header::AUTHORIZATION)
-			.is_none()
-	);
-	assert!(req.extensions().get::<super::Claims>().is_some());
+	request
 }
 
 fn valid_test_token(kid: &str, issuer: &str, audience: &str) -> String {
@@ -857,16 +628,7 @@ fn valid_test_token(kid: &str, issuer: &str, audience: &str) -> String {
 		.unwrap()
 		.as_secs()
 		+ 600;
-	build_unsigned_token(kid, issuer, audience, exp)
-}
-
-fn request_with_bearer(token: &str) -> crate::http::Request {
-	let mut request = crate::http::Request::new(crate::http::Body::empty());
-	request.headers_mut().insert(
-		crate::http::header::AUTHORIZATION,
-		crate::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
-	);
-	request
+	build_signed_token(kid, issuer, audience, exp)
 }
 
 fn introspection_credential_file() -> tempfile::NamedTempFile {
@@ -971,6 +733,435 @@ async fn test_apply_rejects_missing_introspection_credential_file() {
 }
 
 #[tokio::test]
+async fn test_unknown_key_requests_one_rate_limited_remote_refresh() {
+	let manager = test_resource_manager();
+	let resources = crate::resource_manager::ResourceFetcher::managed(manager.clone());
+	let resource = crate::resource_manager::ResourceRef::Http {
+		url: "https://issuer.example.com/.well-known/jwks.json"
+			.parse()
+			.unwrap(),
+		kind: crate::resource_manager::ResourceKind::Jwks,
+	};
+	manager.retain_resources(HashSet::from([resource.clone()]));
+
+	let mut provider = Provider::from_jwks_with_policy(
+		match inline_test_jwks() {
+			FileInlineOrRemote::Inline(jwks) => serde_json::from_str(&jwks).unwrap(),
+			_ => unreachable!(),
+		},
+		"https://issuer.example.com".into(),
+		Some(vec!["gateway".into()]),
+		vec![JWTAlgorithm::Es256],
+		None,
+		JWTValidationOptions::default(),
+	)
+	.unwrap();
+	provider.jwks_refresh = Some(JwksRefresh {
+		resources: resources.clone(),
+		resource: resource.clone(),
+	});
+	let jwt = Jwt::from_providers(vec![provider], Mode::Strict, bearer_location(), false);
+	let mut request = request_with_bearer(&build_unsigned_token_with_algorithm(
+		"rotated-key",
+		"https://issuer.example.com",
+		"gateway",
+		u64::MAX,
+		"ES256",
+	));
+
+	assert!(matches!(
+		jwt.apply(None, &mut request).await,
+		Err(TokenError::UnknownKeyId(key_id)) if key_id == "rotated-key"
+	));
+	assert!(
+		!resources.request_refresh(resource),
+		"the authentication attempt should consume the current refresh allowance"
+	);
+}
+
+fn build_signed_token(kid: &str, iss: &str, aud: &str, exp: u64) -> String {
+	build_signed_token_with_payload(kid, json!({ "iss": iss, "aud": aud, "exp": exp }))
+}
+
+pub(crate) fn build_signed_token_with_payload(kid: &str, payload: serde_json::Value) -> String {
+	// Test key matching the P-256 public coordinates in the JWKS fixtures.
+	const TEST_PRIVATE_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgltxBTVDLg7C6vE1T
+7OtwJIZ/dpm8ygE2MBTjPCY3hgahRANCAARYzu50EeBrT0rELmTGroaGtn0zdjxL
+1lOGr9fGw5wOGcXO0+Gn5F5sIxGyTM0FwnUHFNz2SoixZR5dtxhNc+Lo
+-----END PRIVATE KEY-----
+";
+	crate::crypto::jwt::init();
+	let header = jsonwebtoken::Header {
+		alg: jsonwebtoken::Algorithm::ES256,
+		kid: Some(kid.to_string()),
+		..Default::default()
+	};
+	let key = jsonwebtoken::EncodingKey::from_ec_pem(TEST_PRIVATE_KEY_PEM.as_bytes()).unwrap();
+	jsonwebtoken::encode(&header, &payload, &key).unwrap()
+}
+
+#[test]
+pub fn test_configured_issuer_and_audiences_require_claims() {
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	use jsonwebtoken::errors::ErrorKind;
+
+	// Even an explicitly empty requiredClaims list cannot make identity constraints optional.
+	let (jwt, kid, issuer, allowed_aud) = setup_test_jwt_with_required_claims(HashSet::new());
+	let exp = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs()
+		+ 600;
+
+	let cases = [
+		("aud", json!({ "iss": issuer, "exp": exp })),
+		("iss", json!({ "aud": allowed_aud, "exp": exp })),
+	];
+	for (missing_claim, payload) in cases {
+		let token = build_signed_token_with_payload(kid, payload);
+		match jwt.validate_claims(&token) {
+			Err(TokenError::Invalid(error)) => assert!(
+				matches!(error.kind(), ErrorKind::MissingRequiredClaim(claim) if claim == missing_claim),
+				"expected missing {missing_claim}, got {error:?}"
+			),
+			other => panic!("expected missing {missing_claim}, got {other:?}"),
+		}
+	}
+}
+
+fn build_unsigned_token_without_kid(iss: &str, aud: &str, exp: u64) -> String {
+	use base64::Engine as _;
+	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+	let header = json!({ "alg": "ES256" });
+	let payload = json!({ "iss": iss, "aud": aud, "exp": exp });
+	let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+	let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+	let s = URL_SAFE_NO_PAD.encode(b"sig");
+	format!("{h}.{p}.{s}")
+}
+
+#[test]
+fn test_nbf_validation() {
+	use jsonwebtoken::errors::ErrorKind;
+
+	let now = jsonwebtoken::get_current_timestamp();
+	for required_claims in [
+		JWTValidationOptions::default().required_claims,
+		HashSet::new(),
+		HashSet::from(["exp".to_owned(), "nbf".to_owned()]),
+	] {
+		let (jwt, kid, issuer, aud) = setup_test_jwt_with_required_claims(required_claims);
+		for (nbf, accepted) in [(now - 600, true), (now + 30, true), (now + 864_000, false)] {
+			let token = build_signed_token_with_payload(
+				kid,
+				json!({ "iss": issuer, "aud": aud, "exp": now + 900_000, "nbf": nbf }),
+			);
+			let result = jwt.validate_claims(&token);
+			if accepted {
+				assert!(result.is_ok(), "nbf={nbf}: {result:?}");
+			} else {
+				assert!(matches!(
+					result,
+					Err(TokenError::Invalid(error)) if *error.kind() == ErrorKind::ImmatureSignature
+				));
+			}
+		}
+	}
+}
+
+// Validate specific rejection reasons for tokens: audience, issuer, expiry, missing kid, unknown kid
+#[test]
+pub fn test_jwt_rejections_table() {
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	use jsonwebtoken::errors::ErrorKind;
+
+	let (jwt, kid, issuer, allowed_aud) = setup_test_jwt();
+	let now = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+
+	#[derive(Copy, Clone)]
+	enum Expected {
+		Aud,
+		Iss,
+		Exp,
+	}
+	let cases = [
+		(
+			"aud_mismatch",
+			issuer,
+			"wrong-aud",
+			now + 600,
+			Expected::Aud,
+		),
+		(
+			"iss_mismatch",
+			"https://wrong.example.com",
+			allowed_aud,
+			now + 600,
+			Expected::Iss,
+		),
+		("expired", issuer, allowed_aud, now - 100_000, Expected::Exp),
+	];
+
+	for (name, iss, aud, exp, expected) in cases {
+		let token = build_signed_token(kid, iss, aud, exp);
+		let res = jwt.validate_claims(&token);
+		match res {
+			Err(TokenError::Invalid(e)) => match expected {
+				Expected::Aud => assert!(matches!(e.kind(), ErrorKind::InvalidAudience), "{name}"),
+				Expected::Iss => assert!(matches!(e.kind(), ErrorKind::InvalidIssuer), "{name}"),
+				Expected::Exp => assert!(matches!(e.kind(), ErrorKind::ExpiredSignature), "{name}"),
+			},
+			other => panic!("{name}: expected Invalid(..), got {:?}", other),
+		}
+	}
+
+	// MissingKeyId: token header without kid
+	let token_no_kid = build_unsigned_token_without_kid(issuer, allowed_aud, now + 600);
+	let res = jwt.validate_claims(&token_no_kid);
+	assert!(matches!(res, Err(TokenError::MissingKeyId)));
+
+	// UnknownKeyId: kid not found among providers
+	let token_unknown_kid = build_signed_token("non-existent-kid", issuer, allowed_aud, now + 600);
+	let res = jwt.validate_claims(&token_unknown_kid);
+	assert!(matches!(res, Err(TokenError::UnknownKeyId(_))));
+}
+
+// Strict mode: reject requests that are missing the Authorization header
+#[tokio::test]
+pub async fn test_apply_strict_missing_token() {
+	// Build a Strict-mode Jwt with no providers (not needed for missing-token path)
+	let jwt = super::Jwt {
+		mode: super::Mode::Strict,
+		providers: vec![],
+		location: bearer_location(),
+		preserve_token: false,
+	};
+
+	// Minimal Request without Authorization header
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+
+	// Minimal RequestLog
+	let mut req_log = make_min_req_log();
+
+	let res = jwt.apply(Some(&mut req_log), &mut req).await;
+	assert!(matches!(res, Err(super::TokenError::Missing)));
+}
+
+// RFC 6750 §3: a request with no credentials is challenged, but without an error code.
+#[tokio::test]
+pub async fn test_missing_token_response_has_bare_bearer_challenge() {
+	let jwt = super::Jwt {
+		mode: super::Mode::Strict,
+		providers: vec![],
+		location: bearer_location(),
+		preserve_token: false,
+	};
+
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	let mut req_log = make_min_req_log();
+
+	let err = jwt
+		.apply(Some(&mut req_log), &mut req)
+		.await
+		.expect_err("strict mode should reject a request without a token");
+	let resp = crate::proxy::ProxyError::JwtAuthenticationFailure(err).into_response_with_grpc(false);
+
+	assert_eq!(resp.status(), ::http::StatusCode::UNAUTHORIZED);
+	assert_eq!(
+		resp
+			.headers()
+			.get(::http::header::WWW_AUTHENTICATE)
+			.unwrap(),
+		"Bearer"
+	);
+}
+
+// RFC 6750 §3.1: a rejected token is reported as `invalid_token` so clients know to refresh.
+#[test]
+pub fn test_expired_token_response_reports_invalid_token() {
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	let (jwt, kid, issuer, allowed_aud) = setup_test_jwt();
+	let now = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let expired = build_signed_token(kid, issuer, allowed_aud, now - 100_000);
+
+	let err = jwt
+		.validate_claims(&expired)
+		.expect_err("an expired token should be rejected");
+	assert!(matches!(err, TokenError::Invalid(_)));
+	let resp = crate::proxy::ProxyError::JwtAuthenticationFailure(err).into_response_with_grpc(false);
+
+	assert_eq!(resp.status(), ::http::StatusCode::UNAUTHORIZED);
+	assert_eq!(
+		resp
+			.headers()
+			.get(::http::header::WWW_AUTHENTICATE)
+			.unwrap(),
+		r#"Bearer error="invalid_token", error_description="The bearer token has expired""#
+	);
+}
+
+// Permissive mode: allow requests without a token and do not attach claims
+#[tokio::test]
+pub async fn test_apply_permissive_no_token_ok() {
+	let base = setup_test_jwt().0;
+	let jwt = Jwt {
+		mode: Mode::Permissive,
+		providers: base.providers.clone(),
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	let mut log = make_min_req_log();
+	let res = jwt.apply(Some(&mut log), &mut req).await;
+	assert!(res.is_ok());
+	assert!(req.extensions().get::<super::Claims>().is_none());
+}
+
+// Permissive mode: invalid token does not fail the request and keeps the header
+#[tokio::test]
+pub async fn test_apply_permissive_invalid_token_ok_and_keeps_header() {
+	let (base, kid, issuer, allowed_aud) = setup_test_jwt();
+	let jwt = Jwt {
+		mode: Mode::Permissive,
+		providers: base.providers.clone(),
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		crate::http::header::AUTHORIZATION,
+		crate::http::HeaderValue::from_static("Bearer invalid-token"),
+	);
+	let mut log = make_min_req_log();
+	let res = jwt.apply(Some(&mut log), &mut req).await;
+	assert!(res.is_ok());
+	// Header should remain present on failure in permissive mode
+	assert!(
+		req
+			.headers()
+			.get(crate::http::header::AUTHORIZATION)
+			.is_some()
+	);
+	assert!(req.extensions().get::<super::Claims>().is_none());
+	let _ = (kid, issuer, allowed_aud); // silence unused
+}
+
+// Permissive mode: valid token attaches claims and removes the Authorization header
+#[tokio::test]
+pub async fn test_apply_permissive_valid_token_inserts_claims_and_removes_header() {
+	use std::time::{SystemTime, UNIX_EPOCH};
+	let (base, kid, issuer, allowed_aud) = setup_test_jwt();
+	let jwt = Jwt {
+		mode: Mode::Permissive,
+		providers: base.providers.clone(),
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	let now = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let token = build_signed_token(kid, issuer, allowed_aud, now + 600);
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		crate::http::header::AUTHORIZATION,
+		crate::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+	);
+	let mut log = make_min_req_log();
+	let res = jwt.apply(Some(&mut log), &mut req).await;
+	assert!(res.is_ok());
+	assert!(
+		req
+			.headers()
+			.get(crate::http::header::AUTHORIZATION)
+			.is_none()
+	);
+	assert!(req.extensions().get::<super::Claims>().is_some());
+}
+
+// Optional mode: allow requests without a token and do not attach claims
+#[tokio::test]
+pub async fn test_apply_optional_no_token_ok() {
+	let base = setup_test_jwt().0;
+	let jwt = Jwt {
+		mode: Mode::Optional,
+		providers: base.providers.clone(),
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	let mut log = make_min_req_log();
+	let res = jwt.apply(Some(&mut log), &mut req).await;
+	assert!(res.is_ok());
+	assert!(req.extensions().get::<super::Claims>().is_none());
+}
+
+// Optional mode: if a token is present but invalid, return an error
+#[tokio::test]
+pub async fn test_apply_optional_invalid_token_err() {
+	let base = setup_test_jwt().0;
+	let jwt = Jwt {
+		mode: Mode::Optional,
+		providers: base.providers.clone(),
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	let mut req = crate::http::Request::new(crate::http::Body::empty());
+	req.headers_mut().insert(
+		crate::http::header::AUTHORIZATION,
+		crate::http::HeaderValue::from_static("Bearer invalid-token"),
+	);
+	let mut log = make_min_req_log();
+	let res = jwt.apply(Some(&mut log), &mut req).await;
+	assert!(matches!(res, Err(TokenError::InvalidHeader(_))));
+}
+
+#[tokio::test]
+pub async fn test_apply_optional_valid_token_respects_preserve_token() {
+	use std::time::{SystemTime, UNIX_EPOCH};
+	let (base, kid, issuer, allowed_aud) = setup_test_jwt();
+	let now = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let token = build_signed_token(kid, issuer, allowed_aud, now + 600);
+	for preserve_token in [false, true] {
+		let jwt = Jwt {
+			mode: Mode::Optional,
+			providers: base.providers.clone(),
+			location: bearer_location(),
+			preserve_token,
+		};
+		let mut req = crate::http::Request::new(crate::http::Body::empty());
+		req.headers_mut().insert(
+			crate::http::header::AUTHORIZATION,
+			crate::http::HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+		);
+		let mut log = make_min_req_log();
+		let res = jwt.apply(Some(&mut log), &mut req).await;
+		assert!(res.is_ok());
+		assert_eq!(
+			req
+				.headers()
+				.get(crate::http::header::AUTHORIZATION)
+				.is_some(),
+			preserve_token
+		);
+		assert!(req.extensions().get::<super::Claims>().is_some());
+	}
+}
+
+#[tokio::test]
 pub async fn test_apply_query_parameter_token_inserts_claims_and_removes_query_param() {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -981,12 +1172,13 @@ pub async fn test_apply_query_parameter_token_inserts_claims_and_removes_query_p
 		location: crate::http::auth::AuthorizationLocation::QueryParameter {
 			name: "token".into(),
 		},
+		preserve_token: false,
 	};
 	let now = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap()
 		.as_secs();
-	let token = build_unsigned_token(kid, issuer, allowed_aud, now + 600);
+	let token = build_signed_token(kid, issuer, allowed_aud, now + 600);
 	let mut req = crate::http::Request::new(crate::http::Body::empty());
 	*req.uri_mut() = format!("http://example.com/?token={token}&keep=yes")
 		.parse()
@@ -1013,14 +1205,19 @@ fn make_min_req_log() -> crate::telemetry::log::RequestLog {
 	let log_cfg = log::Config {
 		filter: None,
 		fields: LoggingFields::default(),
-		database_fields: LoggingFields::default(),
+		standard_attributes: Default::default(),
+		session: Default::default(),
 		level: "info".to_string(),
 		format: crate::LoggingFormat::Text,
 		database: None,
 	};
 	let cel = log::CelLogging::new(log_cfg, MetricsConfig::default());
 	let mut prom = Registry::default();
-	let metrics = Arc::new(Metrics::new(&mut prom, FzHashSet::default()));
+	let metrics = Arc::new(Metrics::new(
+		&mut prom,
+		FzHashSet::default(),
+		Default::default(),
+	));
 	let start = agent_core::Timestamp::now();
 	let tcp_info = TCPConnectionInfo {
 		peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 12345),
@@ -1031,23 +1228,30 @@ fn make_min_req_log() -> crate::telemetry::log::RequestLog {
 	RequestLog::new(
 		cel,
 		metrics,
-		crate::llm::cost::ModelCatalog::empty(),
+		crate::llm::catalog::ModelCatalog::empty(),
 		start,
 		tcp_info,
 	)
 }
 
 fn setup_test_multi_jwt() -> (Jwt, ProviderInfo, ProviderInfo) {
+	setup_test_multi_jwt_with_kids("kid-1", "kid-2")
+}
+
+fn setup_test_multi_jwt_with_kids(
+	kid1: &'static str,
+	kid2: &'static str,
+) -> (Jwt, ProviderInfo, ProviderInfo) {
 	let jwks1 = json!({
 		"keys": [
 			{
 				"use": "sig",
 				"kty": "EC",
-				"kid": "kid-1",
+				"kid": kid1,
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -1056,11 +1260,11 @@ fn setup_test_multi_jwt() -> (Jwt, ProviderInfo, ProviderInfo) {
 			{
 				"use": "sig",
 				"kty": "EC",
-				"kid": "kid-2",
+				"kid": kid2,
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -1071,48 +1275,29 @@ fn setup_test_multi_jwt() -> (Jwt, ProviderInfo, ProviderInfo) {
 	let issuer2 = "https://issuer-2.example.com";
 	let aud1 = "aud-1";
 	let aud2 = "aud-2";
-	let kid1 = "kid-1";
-	let kid2 = "kid-2";
 
-	let mut provider1 = Provider::from_jwks(
+	let provider1 = Provider::from_jwks(
 		jwks1,
 		issuer1.to_string(),
 		Some(vec![aud1.to_string()]),
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
-	#[allow(deprecated)]
-	{
-		provider1
-			.keys
-			.get_mut(kid1)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
 
-	let mut provider2 = Provider::from_jwks(
+	let provider2 = Provider::from_jwks(
 		jwks2,
 		issuer2.to_string(),
 		Some(vec![aud2.to_string()]),
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
-	#[allow(deprecated)]
-	{
-		provider2
-			.keys
-			.get_mut(kid2)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
 
 	(
 		Jwt {
 			mode: Mode::Strict,
 			providers: vec![provider1, provider2],
 			location: bearer_location(),
+			preserve_token: false,
 		},
 		(kid1, issuer1, aud1),
 		(kid2, issuer2, aud2),
@@ -1129,36 +1314,186 @@ pub fn test_validate_claims_multi_providers_accepts_both() {
 		.unwrap()
 		.as_secs();
 
-	let token1 = build_unsigned_token(kid1, iss1, aud1, now + 600);
-	let token2 = build_unsigned_token(kid2, iss2, aud2, now + 600);
+	let token1 = build_signed_token(kid1, iss1, aud1, now + 600);
+	let token2 = build_signed_token(kid2, iss2, aud2, now + 600);
 
 	assert!(jwt.validate_claims(&token1).is_ok());
 	assert!(jwt.validate_claims(&token2).is_ok());
 }
 
-// Helper to build a token without the exp claim
-fn build_unsigned_token_without_exp(kid: &str, iss: &str, aud: &str) -> String {
-	use base64::Engine as _;
-	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-	let header = json!({ "alg": "ES256", "kid": kid });
-	let payload = json!({ "iss": iss, "aud": aud, "sub": "test-user" });
-	let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-	let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
-	let s = URL_SAFE_NO_PAD.encode(b"sig");
-	format!("{h}.{p}.{s}")
+// Multiple providers that publish the same key with the same kid.
+// Multiple tokens are validated, one per issuer, and both are accepted.
+#[test]
+pub fn test_validate_claims_multi_providers_shared_kid_accepts_both() {
+	let (jwt, (kid1, iss1, aud1), (kid2, iss2, aud2)) =
+		setup_test_multi_jwt_with_kids("shared-kid", "shared-kid");
+	let now = jsonwebtoken::get_current_timestamp();
+
+	for (kid, iss, aud) in [(kid1, iss1, aud1), (kid2, iss2, aud2)] {
+		let token = build_signed_token(kid, iss, aud, now + 600);
+		let claims = jwt
+			.validate_claims(&token)
+			.unwrap_or_else(|e| panic!("token from {iss} should validate: {e:?}"));
+		assert_eq!(claims.inner.get("iss"), Some(&json!(iss)));
+	}
 }
 
-// Helper to build a token with an expired exp claim
-fn build_unsigned_token_with_expired_exp(kid: &str, iss: &str, aud: &str) -> String {
-	use base64::Engine as _;
-	use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-	let header = json!({ "alg": "ES256", "kid": kid });
-	// exp = 0 means expired (Unix epoch)
-	let payload = json!({ "iss": iss, "aud": aud, "sub": "test-user", "exp": 0 });
-	let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
-	let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
-	let s = URL_SAFE_NO_PAD.encode(b"sig");
-	format!("{h}.{p}.{s}")
+// Multiple providers that publish the same key under the same kid.
+// The token's aud does not match either provider, so the token is rejected with InvalidAudience by the correct issuer.
+#[test]
+pub fn test_validate_claims_multi_providers_shared_kid_reports_matching_provider_error() {
+	use jsonwebtoken::errors::ErrorKind;
+
+	let (jwt, (kid1, iss1, aud1), (kid2, iss2, _)) =
+		setup_test_multi_jwt_with_kids("shared-kid", "shared-kid");
+	let now = jsonwebtoken::get_current_timestamp();
+
+	for (kid, iss) in [(kid1, iss1), (kid2, iss2)] {
+		let token = build_signed_token(kid, iss, "wrong-aud", now + 600);
+		let result = jwt.validate_claims(&token);
+		assert!(
+			matches!(
+				result,
+				Err(TokenError::Invalid(ref error)) if *error.kind() == ErrorKind::InvalidAudience
+			),
+			"{iss}: expected InvalidAudience, got {result:?}"
+		);
+	}
+
+	// No provider for the issuer, but the kid matches both providers.
+	let token = build_signed_token(kid1, "https://unknown.example.com", aud1, now + 600);
+	let result = jwt.validate_claims(&token);
+	assert!(
+		matches!(
+			result,
+			Err(TokenError::Invalid(ref error)) if *error.kind() == ErrorKind::InvalidIssuer
+		),
+		"expected InvalidIssuer, got {result:?}"
+	);
+
+	// No provider for the kid, but the issuer matches one provider.
+	let token = build_signed_token("non-existent-kid", iss1, aud1, now + 600);
+	assert!(matches!(
+		jwt.validate_claims(&token),
+		Err(TokenError::UnknownKeyId(_))
+	));
+}
+
+// Multiple provider with the same kid but have different issuers.
+// The provider with the matching issuer is used to validate the token, not just the kid.
+#[test]
+pub fn test_validate_claims_multi_providers_colliding_kid_different_keys() {
+	let ed25519_jwks = json!({
+		"keys": [
+			{
+				"use": "sig",
+				"kty": "OKP",
+				"kid": "shared-kid",
+				"crv": "Ed25519",
+				"x": "2-Jj2UvNCvQiUPNYRgSi0cJSPiJI6Rs6D0UTeEpQVj8"
+			}
+		]
+	});
+	let ec_jwks = json!({
+		"keys": [
+			{
+				"use": "sig",
+				"kty": "EC",
+				"kid": "shared-kid",
+				"crv": "P-256",
+				"alg": "ES256",
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
+			}
+		]
+	});
+	let ed25519_provider = Provider::from_jwks(
+		serde_json::from_value(ed25519_jwks).unwrap(),
+		"https://issuer-1.example.com".to_string(),
+		Some(vec!["aud-1".to_string()]),
+		JWTValidationOptions::default(),
+	)
+	.unwrap();
+	let ec_provider = Provider::from_jwks(
+		serde_json::from_value(ec_jwks).unwrap(),
+		"https://issuer-2.example.com".to_string(),
+		Some(vec!["aud-2".to_string()]),
+		JWTValidationOptions::default(),
+	)
+	.unwrap();
+	let jwt = Jwt {
+		mode: Mode::Strict,
+		providers: vec![ed25519_provider, ec_provider],
+		location: bearer_location(),
+		preserve_token: false,
+	};
+
+	// Sign with the second provider's key and validate with the second provider's iss and aud.
+	let token = build_signed_token(
+		"shared-kid",
+		"https://issuer-2.example.com",
+		"aud-2",
+		jsonwebtoken::get_current_timestamp() + 600,
+	);
+	let result = jwt.validate_claims(&token);
+	assert!(result.is_ok(), "expected token to validate, got {result:?}");
+}
+
+// Multiple providers share the same issuer and kid, but the audiences are different.
+// The provider with the matching audience, issuer, and kid is used to validate the token, not just the iss/kid.
+#[test]
+pub fn test_validate_claims_multi_providers_same_issuer() {
+	use jsonwebtoken::errors::ErrorKind;
+
+	let jwks = json!({
+		"keys": [
+			{
+				"use": "sig",
+				"kty": "EC",
+				"kid": "shared-kid",
+				"crv": "P-256",
+				"alg": "ES256",
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
+			}
+		]
+	});
+	let issuer = "https://issuer.example.com";
+	let providers = ["aud-1", "aud-2"].map(|aud| {
+		Provider::from_jwks(
+			serde_json::from_value(jwks.clone()).unwrap(),
+			issuer.to_string(),
+			Some(vec![aud.to_string()]),
+			JWTValidationOptions::default(),
+		)
+		.unwrap()
+	});
+	let jwt = Jwt {
+		mode: Mode::Strict,
+		providers: providers.into(),
+		location: bearer_location(),
+		preserve_token: false,
+	};
+	let now = jsonwebtoken::get_current_timestamp();
+
+	for aud in ["aud-1", "aud-2"] {
+		let token = build_signed_token("shared-kid", issuer, aud, now + 600);
+		let result = jwt.validate_claims(&token);
+		assert!(
+			result.is_ok(),
+			"{aud}: expected token to validate, got {result:?}"
+		);
+	}
+
+	let token = build_signed_token("shared-kid", issuer, "aud-3", now + 600);
+	let result = jwt.validate_claims(&token);
+	assert!(
+		matches!(
+			result,
+			Err(TokenError::Invalid(ref error)) if *error.kind() == ErrorKind::InvalidAudience
+		),
+		"expected InvalidAudience, got {result:?}"
+	);
 }
 
 // Empty required_claims accepts tokens without exp claim
@@ -1172,8 +1507,8 @@ pub fn test_empty_required_claims_accepts_token_without_exp() {
 				"kid": "no-exp-kid",
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -1186,7 +1521,7 @@ pub fn test_empty_required_claims_accepts_token_without_exp() {
 		required_claims: HashSet::new(),
 	};
 
-	let mut provider = Provider::from_jwks(
+	let provider = Provider::from_jwks(
 		jwks,
 		issuer.to_string(),
 		Some(vec![aud.to_string()]),
@@ -1194,23 +1529,17 @@ pub fn test_empty_required_claims_accepts_token_without_exp() {
 	)
 	.unwrap();
 
-	#[allow(deprecated)]
-	{
-		provider
-			.keys
-			.get_mut(kid)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
-
 	let jwt = Jwt {
 		mode: Mode::Strict,
 		providers: vec![provider],
 		location: bearer_location(),
+		preserve_token: false,
 	};
 
-	let token = build_unsigned_token_without_exp(kid, issuer, aud);
+	let token = build_signed_token_with_payload(
+		kid,
+		json!({ "iss": issuer, "aud": aud, "sub": "test-user" }),
+	);
 	let result = jwt.validate_claims(&token);
 	assert!(
 		result.is_ok(),
@@ -1235,8 +1564,8 @@ pub fn test_default_required_claims_rejects_token_without_exp() {
 				"kid": "default-kid",
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -1245,7 +1574,7 @@ pub fn test_default_required_claims_rejects_token_without_exp() {
 	let aud = "default-aud";
 	let kid = "default-kid";
 
-	let mut provider = Provider::from_jwks(
+	let provider = Provider::from_jwks(
 		jwks,
 		issuer.to_string(),
 		Some(vec![aud.to_string()]),
@@ -1253,23 +1582,17 @@ pub fn test_default_required_claims_rejects_token_without_exp() {
 	)
 	.unwrap();
 
-	#[allow(deprecated)]
-	{
-		provider
-			.keys
-			.get_mut(kid)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
-
 	let jwt = Jwt {
 		mode: Mode::Strict,
 		providers: vec![provider],
 		location: bearer_location(),
+		preserve_token: false,
 	};
 
-	let token = build_unsigned_token_without_exp(kid, issuer, aud);
+	let token = build_signed_token_with_payload(
+		kid,
+		json!({ "iss": issuer, "aud": aud, "sub": "test-user" }),
+	);
 	let result = jwt.validate_claims(&token);
 	assert!(
 		result.is_err(),
@@ -1288,8 +1611,8 @@ pub fn test_empty_required_claims_still_rejects_expired_tokens() {
 				"kid": "expired-kid",
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -1302,7 +1625,7 @@ pub fn test_empty_required_claims_still_rejects_expired_tokens() {
 		required_claims: HashSet::new(),
 	};
 
-	let mut provider = Provider::from_jwks(
+	let provider = Provider::from_jwks(
 		jwks,
 		issuer.to_string(),
 		Some(vec![aud.to_string()]),
@@ -1310,23 +1633,17 @@ pub fn test_empty_required_claims_still_rejects_expired_tokens() {
 	)
 	.unwrap();
 
-	#[allow(deprecated)]
-	{
-		provider
-			.keys
-			.get_mut(kid)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
-
 	let jwt = Jwt {
 		mode: Mode::Strict,
 		providers: vec![provider],
 		location: bearer_location(),
+		preserve_token: false,
 	};
 
-	let token = build_unsigned_token_with_expired_exp(kid, issuer, aud);
+	let token = build_signed_token_with_payload(
+		kid,
+		json!({ "iss": issuer, "aud": aud, "sub": "test-user", "exp": 0 }),
+	);
 	let result = jwt.validate_claims(&token);
 	assert!(
 		result.is_err(),
@@ -1345,8 +1662,8 @@ pub fn test_required_claims_with_nbf_rejects_missing_nbf() {
 				"kid": "nbf-kid",
 				"crv": "P-256",
 				"alg": "ES256",
-				"x": "XZHF8Em5LbpqfgewAalpSEH4Ka2I2xjcxxUt2j6-lCo",
-				"y": "g3DFz45A7EOUMgmsNXatrXw1t-PG5xsbkxUs851RxSE"
+				"x": "WM7udBHga09KxC5kxq6GhrZ9M3Y8S9ZThq_XxsOcDhk",
+				"y": "xc7T4afkXmwjEbJMzQXCdQcU3PZKiLFlHl23GE1z4ug"
 			}
 		]
 	});
@@ -1359,7 +1676,7 @@ pub fn test_required_claims_with_nbf_rejects_missing_nbf() {
 		required_claims: HashSet::from(["exp".to_owned(), "nbf".to_owned()]),
 	};
 
-	let mut provider = Provider::from_jwks(
+	let provider = Provider::from_jwks(
 		jwks,
 		issuer.to_string(),
 		Some(vec![aud.to_string()]),
@@ -1367,20 +1684,11 @@ pub fn test_required_claims_with_nbf_rejects_missing_nbf() {
 	)
 	.unwrap();
 
-	#[allow(deprecated)]
-	{
-		provider
-			.keys
-			.get_mut(kid)
-			.unwrap()
-			.validation
-			.insecure_disable_signature_validation();
-	}
-
 	let jwt = Jwt {
 		mode: Mode::Strict,
 		providers: vec![provider],
 		location: bearer_location(),
+		preserve_token: false,
 	};
 
 	// Token with exp but without nbf should be rejected when nbf is required
@@ -1389,7 +1697,7 @@ pub fn test_required_claims_with_nbf_rejects_missing_nbf() {
 		.duration_since(UNIX_EPOCH)
 		.unwrap()
 		.as_secs();
-	let token = build_unsigned_token(kid, issuer, aud, now + 600);
+	let token = build_signed_token(kid, issuer, aud, now + 600);
 	let result = jwt.validate_claims(&token);
 	assert!(
 		result.is_err(),

@@ -4,6 +4,7 @@ use anyhow::anyhow;
 use futures_core::stream::BoxStream;
 use futures_util::{StreamExt, TryFutureExt};
 use headers::HeaderMapExt;
+use http_body_util::BodyExt as _;
 use rmcp::model::{
 	ClientJsonRpcMessage, ClientNotification, ClientRequest, JsonRpcRequest, ServerJsonRpcMessage,
 };
@@ -34,7 +35,7 @@ pub struct Client {
 }
 
 struct SseClient {
-	client: ClientCore,
+	uri: Uri,
 
 	events: BoxedSseStream,
 }
@@ -67,8 +68,16 @@ impl crate::mcp::upstream::stdio::MCPTransport for SseClient {
 		ctx: &IncomingRequestContext,
 	) -> impl Future<Output = Result<(), UpstreamError>> + Send + 'static {
 		let ctx = ctx.clone();
-		let client = self.client.clone();
-		Box::pin(async move { client.send_message(item, &ctx).map_err(Into::into).await })
+		let uri = self.uri.clone();
+		Box::pin(async move {
+			let http_client = ctx
+				.extensions()
+				.get::<super::McpHttpClient>()
+				.cloned()
+				.ok_or(UpstreamError::Send)?;
+			let client = ClientCore { http_client, uri };
+			client.send_message(item, &ctx).map_err(Into::into).await
+		})
 	}
 	async fn close(&mut self) -> Result<(), UpstreamError> {
 		Ok(())
@@ -92,7 +101,7 @@ impl ClientCore {
 
 		ctx.apply(&mut req).map_err(ClientError::new)?;
 
-		let resp = self.http_client.call(req).await.map_err(ClientError::new)?;
+		let resp = self.http_client.call(req).await?;
 
 		if !resp.status().is_success() {
 			return Err(ClientError::Status(Box::new(resp)));
@@ -133,7 +142,7 @@ impl ClientCore {
 				let (body, _encoding) =
 					crate::http::compression::decompress_body(resp.into_body(), content_encoding.as_ref())
 						.map_err(ClientError::new)?;
-				let event_stream = SseStream::from_byte_stream(body.into_data_stream()).boxed();
+				let event_stream = SseStream::from_bytes_stream(body.into_data_stream()).boxed();
 				Ok(StreamableHttpPostResponse::Sse(event_stream, None))
 			},
 			_ => Err(ClientError::new(anyhow!(
@@ -152,6 +161,20 @@ impl Client {
 			client: ClientCore { http_client, uri },
 			active_stream: Default::default(),
 		}
+	}
+
+	/// Shares `prev`'s open stream and pinned endpoint.
+	pub fn adopt(&mut self, prev: &Client) {
+		self.active_stream = prev.active_stream.clone();
+		self.client.http_client.adopt(&prev.client.http_client);
+	}
+
+	/// The stream outlives the request that opened it, so each message carries the client that
+	/// sends it.
+	fn with_client(&self, ctx: &IncomingRequestContext) -> IncomingRequestContext {
+		let mut ctx = ctx.clone();
+		ctx.extensions_mut().insert(self.client.http_client.clone());
+		ctx
 	}
 
 	pub fn get_session_state(&self) -> http::sessionpersistence::MCPSession {
@@ -187,10 +210,7 @@ impl Client {
 
 		let (post_uri, sse) = self.establish_sse(ctx).await?;
 		let transport = SseClient {
-			client: ClientCore {
-				uri: post_uri,
-				..self.client.clone()
-			},
+			uri: post_uri,
 			events: sse,
 		};
 
@@ -234,7 +254,7 @@ impl Client {
 		ctx: &IncomingRequestContext,
 	) -> Result<ServerJsonRpcMessage, UpstreamError> {
 		let stream = self.get_stream(ctx).await?;
-		stream.send_message(req, ctx).await
+		stream.send_message(req, &self.with_client(ctx)).await
 	}
 
 	pub async fn send_notification(
@@ -243,7 +263,18 @@ impl Client {
 		ctx: &IncomingRequestContext,
 	) -> Result<(), UpstreamError> {
 		let stream = self.get_stream(ctx).await?;
-		stream.send_notification(req, ctx).await
+		stream.send_notification(req, &self.with_client(ctx)).await
+	}
+
+	pub async fn send_client_message(
+		&self,
+		message: ClientJsonRpcMessage,
+		ctx: &IncomingRequestContext,
+	) -> Result<(), UpstreamError> {
+		let stream = self.get_stream(ctx).await?;
+		stream
+			.send_client_message(message, &self.with_client(ctx))
+			.await
 	}
 }
 

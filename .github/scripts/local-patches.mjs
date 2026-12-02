@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 // The lockfiles whose versions are compared, as this repository lays them out.
-export const LOCKFILES = ["Cargo.lock", "go.mod", "tools/go.mod", "ui/package-lock.json"];
+export const LOCKFILES = ["Cargo.lock", "go.mod", "tools/go.mod", "ui/pnpm-lock.yaml"];
 const LINE = /^local-patch:\s+(\S+)\s+(\S+)\s+([^\s;]+)/gmu;
 
 /** The local patches named in merged pull request descriptions, one per advisory and package, newest PR first. */
@@ -38,15 +38,11 @@ export function versionsIn(path, text, packageName) {
     const pattern = new RegExp(`^(?:require[ \\t]+|[ \\t]+)${escape(packageName)}[ \\t]+(v\\S+)`, "gmu");
     return sortedUnique([...text.matchAll(pattern)].map(([, version]) => version));
   }
-  if (path.endsWith("package-lock.json")) {
-    try {
-      const packages = JSON.parse(text).packages ?? {};
-      return sortedUnique(Object.entries(packages)
-        .filter(([key]) => key === `node_modules/${packageName}` || key.endsWith(`/node_modules/${packageName}`))
-        .map(([, entry]) => entry?.version).filter(Boolean));
-    } catch {
-      return [];
-    }
+  if (path.endsWith("pnpm-lock.yaml")) {
+    // Lockfile version 9 keys each installed package as `name@version:` (quoted when scoped) under `packages:`, and
+    // again under `snapshots:`, where a peer suffix in parentheses may follow the version.
+    const pattern = new RegExp(`^  '?${escape(packageName)}@([^'():\\s]+)`, "gmu");
+    return sortedUnique([...text.matchAll(pattern)].map(([, version]) => version));
   }
   return [];
 }

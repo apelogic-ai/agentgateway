@@ -7,6 +7,7 @@ use std::{cmp, env};
 use agent_core::durfmt;
 use agent_core::env::ENV;
 use agent_core::prelude::*;
+use ipnet::IpNet;
 use secrecy::ExposeSecret;
 
 use crate::control::caclient;
@@ -15,12 +16,14 @@ use crate::telemetry::trc;
 use crate::types::discovery::{Identity, WaypointIdentity};
 use crate::util::ErrorContext;
 use crate::{
-	Address, Config, ConfigSource, DnsLookupFamily, NestedRawConfig, RawLoggingFields,
-	RawLoggingLevel, StringOrInt, ThreadingMode, XDSConfig, cel, client, serdes, telemetry, types,
+	Address, Config, ConfigSource, ConfigStoreMode, DnsLookupFamily, NestedRawConfig,
+	RawLoggingDatabase, RawLoggingFields, RawLoggingLevel, StorageConfig, StringOrInt, ThreadingMode,
+	XDSConfig, cel, client, serdes, telemetry, types,
 };
 
-const DEFAULT_UI_USER_ATTRIBUTE: &str = r#"coalesce(apiKey.user, apiKey.name, apiKey.owner, jwt.sub, jwt.email, basicAuth.username, source.identity.namespace + "/" + source.identity.serviceAccount, source.subjectCn, null)"#;
+const DEFAULT_UI_USER_ATTRIBUTE: &str = r#"coalesce(jwt.email, jwt.sub, apiKey["agentgateway.dev/owner"], apiKey.user, apiKey.owner, basicAuth.username, source.identity.namespace + "/" + source.identity.serviceAccount, source.subjectCn, null)"#;
 const DEFAULT_UI_GROUP_ATTRIBUTE: &str = r#"coalesce(apiKey.group, jwt.groups[0], null)"#;
+const DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV: &str = "AGENTGATEWAY_DYNAMIC_BACKEND_BLOCKED_CIDRS";
 
 #[derive(Default)]
 struct TracingEnvOverrides {
@@ -29,13 +32,66 @@ struct TracingEnvOverrides {
 	protocol: Option<trc::Protocol>,
 }
 
+/// Trims surrounding whitespace from the url and validates the settings.
+fn normalize_database_config(
+	field: &str,
+	mut database: crate::database::DatabaseConfig,
+) -> anyhow::Result<crate::database::DatabaseConfig> {
+	database.url = database.url.trim().to_string();
+	if database.url.is_empty() {
+		anyhow::bail!("{field}.url must not be empty");
+	}
+	if database.max_connections == Some(0) {
+		anyhow::bail!("{field}.maxConnections must be greater than zero");
+	}
+	Ok(database)
+}
+
+/// Resolves the request log database from `config.logging.database`, falling back to the primary
+/// `config.database` when no url is set.
+fn resolve_logging_database(
+	logging: Option<&RawLoggingDatabase>,
+	primary: Option<&crate::database::DatabaseConfig>,
+) -> anyhow::Result<Option<crate::database::DatabaseConfig>> {
+	const FIELD: &str = "config.logging.database";
+	let Some(logging) = logging else {
+		return Ok(primary.cloned());
+	};
+	if logging.enabled == Some(false) {
+		// A disabled store is never started, so its other settings are not validated.
+		return Ok(None);
+	}
+	let Some(explicit) = logging.connection() else {
+		if logging.max_connections.is_some() {
+			anyhow::bail!("{FIELD}.maxConnections requires {FIELD}.url");
+		}
+		if logging.enabled == Some(true) && primary.is_none() {
+			anyhow::bail!("{FIELD}.enabled=true requires {FIELD}.url or config.database.url");
+		}
+		return Ok(primary.cloned());
+	};
+	normalize_database_config(FIELD, explicit).map(Some)
+}
+
 pub fn parse_config(
 	contents: String,
 	local_config_source: Option<ConfigSource>,
 ) -> anyhow::Result<Config> {
-	let nested: NestedRawConfig = serdes::yamlviajson::from_str(&contents).ctx("invalid config")?;
-	let raw = nested.config.unwrap_or_default();
+	// Shellexpend before parsing it
+	let contents = contents.replace("# yaml-language-server: $schema", "#");
+	let contents = shellexpand::full(&contents)?;
+	let nested: NestedRawConfig = serdes::yaml::from_str(&contents).ctx("invalid config")?;
+	let mut raw = nested.config.unwrap_or_default();
+	raw.backend.dynamic_backend_blocked_cidrs = parse_dynamic_backend_blocked_cidrs()?;
 	cel::register_custom_functions(&raw.custom_functions).ctx("invalid config.customFunctions")?;
+	let sensitive_headers = raw
+		.sensitive_headers
+		.iter()
+		.map(|name| {
+			::http::HeaderName::from_str(name)
+				.map_err(|e| anyhow::anyhow!("invalid sensitive header '{name}': {e}"))
+		})
+		.collect::<anyhow::Result<Vec<_>>>()?;
 
 	let ipv6_enabled = parse::<bool>("IPV6_ENABLED")?
 		.or(raw.enable_ipv6)
@@ -60,7 +116,7 @@ pub fn parse_config(
 		.or(local_config_source);
 
 	let dns = raw.dns.unwrap_or_default();
-	let dns_lookup_family = match env::var("DNS_LOOKUP_FAMILY") {
+	let dns_lookup_family = match env_var("DNS_LOOKUP_FAMILY") {
 		Ok(val) => Some(DnsLookupFamily::from_env_str(&val).ctx("invalid DNS_LOOKUP_FAMILY")?),
 		Err(_) => None,
 	}
@@ -132,10 +188,12 @@ pub fn parse_config(
 		} else {
 			crate::control::RootCert::Default
 		};
+		let headers = parse_headers("XDS_HEADER_").ctx("invalid XDS_HEADER_*")?;
 		XDSConfig {
 			address,
 			auth,
 			ca_cert: xds_root_cert,
+			headers,
 			namespace: namespace.into(),
 			gateway: gateway.into(),
 			local_config,
@@ -227,6 +285,12 @@ pub fn parse_config(
 	} else {
 		None
 	};
+
+	let spiffe = raw
+		.spiffe
+		.and_then(|cfg| cfg.endpoint)
+		.map(|endpoint| crate::control::spiffe::Config { endpoint });
+
 	let network = parse("NETWORK")?.or(raw.network).unwrap_or_default();
 
 	// Self-identity for locality-aware load balancing.
@@ -282,6 +346,34 @@ pub fn parse_config(
 		.unwrap_or_default();
 	let termination_max_deadline =
 		parse_duration("CONNECTION_TERMINATION_DEADLINE")?.or(raw.connection_termination_deadline);
+	let termination_max_deadline = match termination_max_deadline {
+		Some(period) => period,
+		None => match parse::<u64>("TERMINATION_GRACE_PERIOD_SECONDS")? {
+			// We want our drain period to be less than Kubernetes, so we can use the last few seconds
+			// to abruptly terminate anything remaining before Kubernetes SIGKILLs us.
+			// We could just take the SIGKILL, but it is even more abrupt (TCP RST vs RST_STREAM/TLS close, etc)
+			// Note: we do this in code instead of in configuration so that we can use downward API to expose this variable
+			// if it is added to Kubernetes (https://github.com/kubernetes/kubernetes/pull/125746).
+			Some(secs) => Duration::from_secs(cmp::max(
+				if secs > 10 {
+					secs - 5
+				} else {
+					// If the grace period is really low give less buffer
+					secs - 1
+				},
+				1,
+			)),
+			None => Duration::from_secs(5),
+		},
+	};
+	let termination_min_deadline = if termination_min_deadline > termination_max_deadline {
+		warn!(
+			"connectionMinTerminationDeadline ({termination_min_deadline:?}) exceeds connectionTerminationDeadline ({termination_max_deadline:?}); using the maximum for both"
+		);
+		termination_max_deadline
+	} else {
+		termination_min_deadline
+	};
 	let tracing_env = resolve_tracing_env_overrides().ctx("invalid tracing environment overrides")?;
 
 	let mut otlp_headers = raw
@@ -326,12 +418,21 @@ pub fn parse_config(
 		ThreadingMode::default()
 	};
 
-	let session_encoder = if let Some(key) = parse::<String>("SESSION_KEY")? {
-		crate::http::sessionpersistence::Encoder::aes(key.trim())
-			.ctx("invalid session persistence key SESSION_KEY")?
+	let session_key_env = parse::<String>("SESSION_KEY")?;
+	let session_key_unset = session_key_env.is_none() && raw.session.is_none();
+	let session_encoder = if let Some(key) = session_key_env {
+		if key.trim() == "disabled" {
+			crate::http::sessionpersistence::Encoder::base64()
+		} else {
+			crate::http::sessionpersistence::Encoder::aes(key.trim())
+				.ctx("invalid session persistence key SESSION_KEY")?
+		}
 	} else {
 		match raw.session.as_ref() {
 			None => crate::http::sessionpersistence::Encoder::base64(),
+			Some(session) if session.key.expose_secret() == "disabled" => {
+				crate::http::sessionpersistence::Encoder::base64()
+			},
 			Some(session) => {
 				let key = session.key.expose_secret();
 				crate::http::sessionpersistence::Encoder::aes(key)
@@ -349,21 +450,35 @@ pub fn parse_config(
 	let dynamic_ca_cert_cache =
 		parse_dynamic_ca_cert_cache_config().ctx("invalid dynamic CA cert cache config")?;
 
-	let model_catalog_sources = parse::<String>("MODEL_CATALOG_PATHS")?
-		.map(|s| {
-			s.split(',')
-				.map(|p| PathBuf::from(p.trim()))
-				.filter(|p| !p.as_os_str().is_empty())
-				.map(|file| crate::ModelCatalogSource::File { file })
-				.collect::<Vec<_>>()
-		})
-		.or(raw.model_catalog)
-		.unwrap_or_default();
+	let model_catalog_sources = raw.model_catalog.unwrap_or_default();
 	let database = raw
 		.database
 		.clone()
-		.or_else(|| raw.logging.as_ref().and_then(|l| l.database.clone()));
+		.map(|database| normalize_database_config("config.database", database))
+		.transpose()?;
+	let logging_database = resolve_logging_database(
+		raw.logging.as_ref().and_then(|l| l.database.as_ref()),
+		database.as_ref(),
+	)?;
 
+	let mut storage_mode = raw.storage.clone().unwrap_or_default().mode;
+	if parse::<bool>("UI_READ_ONLY")?.unwrap_or(false) {
+		storage_mode = ConfigStoreMode::ReadOnly;
+	};
+	let storage = StorageConfig { mode: storage_mode };
+	if storage.mode == ConfigStoreMode::Hybrid && database.is_none() {
+		anyhow::bail!("config.storage.mode=hybrid requires config.database.url");
+	}
+	if storage.mode == ConfigStoreMode::Hybrid
+		&& database.as_ref().is_some_and(|database| {
+			crate::database::is_postgres_url(&database.url) && database.max_connections == Some(1)
+		}) {
+		anyhow::bail!(
+			"config.database.maxConnections must be at least 2 for PostgreSQL hybrid storage"
+		);
+	}
+
+	let hbone_defaults = agent_hbone::Config::default();
 	Ok(crate::Config {
 		ipv6_enabled,
 		network: network.clone().into(),
@@ -374,32 +489,17 @@ pub fn parse_config(
 		self_addr,
 		xds,
 		ca,
+		spiffe,
 		num_worker_threads: parse_worker_threads(raw.worker_threads)
 			.ctx("invalid WORKER_THREADS/config.workerThreads")?,
 		termination_min_deadline,
 		threading_mode,
 		backend: raw.backend,
+		callouts: raw.callouts,
 		admin_runtime_handle: None,
-		termination_max_deadline: match termination_max_deadline {
-				Some(period) => period,
-				None => match parse::<u64>("TERMINATION_GRACE_PERIOD_SECONDS")? {
-				// We want our drain period to be less than Kubernetes, so we can use the last few seconds
-				// to abruptly terminate anything remaining before Kubernetes SIGKILLs us.
-				// We could just take the SIGKILL, but it is even more abrupt (TCP RST vs RST_STREAM/TLS close, etc)
-				// Note: we do this in code instead of in configuration so that we can use downward API to expose this variable
-				// if it is added to Kubernetes (https://github.com/kubernetes/kubernetes/pull/125746).
-				Some(secs) => Duration::from_secs(cmp::max(
-					if secs > 10 {
-						secs - 5
-					} else {
-						// If the grace period is really low give less buffer
-						secs - 1
-					},
-					1,
-				)),
-				None => Duration::from_secs(5),
-			},
-		},
+		budget_policy: Arc::new(crate::http::budget::BudgetPolicy::default()),
+		config_reload_status: Arc::new(crate::ConfigReloadStatus::default()),
+		termination_max_deadline,
 		tracing: raw
 			.tracing
 			.clone()
@@ -464,6 +564,10 @@ pub fn parse_config(
 			.transpose()
 			.ctx("invalid config.tracing")?,
 		metrics: telemetry::log::MetricsConfig {
+			label_value_limit: parse_default(
+				"METRICS_LABEL_VALUE_LIMIT",
+				crate::telemetry::metrics::DEFAULT_LABEL_VALUE_LIMIT,
+			)?,
 			excluded_metrics: raw
 				.metrics
 				.as_ref()
@@ -496,6 +600,7 @@ pub fn parse_config(
 				.ctx("invalid config.metrics.fields")?
 				.unwrap_or_default(),
 		},
+		histograms: raw.histograms,
 		logging: telemetry::log::Config {
 			filter: raw
 					.logging
@@ -516,19 +621,22 @@ pub fn parse_config(
 				.as_ref()
 				.and_then(|l| l.format.clone())
 				.unwrap_or_default(),
-			database: database.clone(),
+			database: logging_database.clone(),
 				fields: logging_fields(raw.logging.as_ref().and_then(|f| f.fields.clone()))
 					.ctx("invalid config.logging.fields")?,
-				database_fields: if database.is_some() {
-					database_logging_fields(raw.standard_attributes.as_ref())
-						.ctx("invalid config.standardAttributes")?
-				} else {
-					Default::default()
-				},
+				standard_attributes: Arc::new(arc_swap::ArcSwap::from_pointee(
+					standard_attributes(raw.standard_attributes.as_ref())
+						.ctx("invalid config.standardAttributes")?,
+				)),
+				session: Arc::new(arc_swap::ArcSwapOption::new(
+					session_attribute(raw.standard_attributes.as_ref())
+						.ctx("invalid config.standardAttributes.session")?,
+				)),
 		},
 		dns: client::Config {
 			resolver_cfg,
 			resolver_opts,
+			max_ttl: dns.max_ttl,
 		},
 		proxy_metadata: crate::ProxyMetadata {
 			instance_ip: ENV.instance_ip.clone(),
@@ -550,28 +658,34 @@ pub fn parse_config(
 			sources: model_catalog_sources,
 		},
 		database,
+		storage,
+		file_access: raw.file_access.clone().unwrap_or_default(),
+		sensitive_headers,
 		session_encoder,
+		session_key_unset,
 		oidc_cookie_encoder,
 			hbone: Arc::new(agent_hbone::Config {
-				// window size: per-stream limit
-				window_size: parse("HTTP2_STREAM_WINDOW_SIZE")
-					.ctx("invalid HTTP2_STREAM_WINDOW_SIZE")?
-					.or(raw.hbone.as_ref().and_then(|h| h.window_size))
-					.unwrap_or(4u32 * 1024 * 1024),
-			// connection window size: per connection.
-			// Setting this to the same value as window_size can introduce deadlocks in some applications
-			// where clients do not read data on streamA until they receive data on streamB.
-			// If streamA consumes the entire connection window, we enter a deadlock.
-			// A 4x limit should be appropriate without introducing too much potential buffering.
-				connection_window_size: parse("HTTP2_CONNECTION_WINDOW_SIZE")?
-					.or(raw.hbone.as_ref().and_then(|h| h.connection_window_size))
-					.unwrap_or(16u32 * 1024 * 1024),
-				frame_size: parse("HTTP2_FRAME_SIZE")?
-					.or(raw.hbone.as_ref().and_then(|h| h.frame_size))
-					.unwrap_or(1024u32 * 1024),
-				pool_max_streams_per_conn: parse("POOL_MAX_STREAMS_PER_CONNECTION")?
-					.or(raw.hbone.as_ref().and_then(|h| h.pool_max_streams_per_conn))
-					.unwrap_or(100u16),
+				h2: agent_hbone::H2Config {
+					// window size: per-stream limit
+					window_size: parse("HTTP2_STREAM_WINDOW_SIZE")
+						.ctx("invalid HTTP2_STREAM_WINDOW_SIZE")?
+						.or(raw.hbone.as_ref().and_then(|h| h.window_size))
+						.unwrap_or(hbone_defaults.h2.window_size),
+					// connection window size: per connection.
+					// Setting this to the same value as window_size can introduce deadlocks in some applications
+					// where clients do not read data on streamA until they receive data on streamB.
+					// If streamA consumes the entire connection window, we enter a deadlock.
+					// A 4x limit should be appropriate without introducing too much potential buffering.
+					connection_window_size: parse("HTTP2_CONNECTION_WINDOW_SIZE")?
+						.or(raw.hbone.as_ref().and_then(|h| h.connection_window_size))
+						.unwrap_or(hbone_defaults.h2.connection_window_size),
+					frame_size: parse("HTTP2_FRAME_SIZE")?
+						.or(raw.hbone.as_ref().and_then(|h| h.frame_size))
+						.unwrap_or(hbone_defaults.h2.frame_size),
+					max_streams_per_conn: parse("POOL_MAX_STREAMS_PER_CONNECTION")?
+						.or(raw.hbone.as_ref().and_then(|h| h.pool_max_streams_per_conn))
+						.unwrap_or(hbone_defaults.h2.max_streams_per_conn),
+				},
 				pool_unused_release_timeout: parse_duration("POOL_UNUSED_RELEASE_TIMEOUT")?
 					.or(
 						raw
@@ -579,7 +693,7 @@ pub fn parse_config(
 						.as_ref()
 						.and_then(|h| h.pool_unused_release_timeout),
 				)
-				.unwrap_or(Duration::from_secs(60 * 5)),
+				.unwrap_or(hbone_defaults.pool_unused_release_timeout),
 		}),
 	})
 }
@@ -605,7 +719,7 @@ fn logging_fields(fields: Option<RawLoggingFields>) -> anyhow::Result<LoggingFie
 	})
 }
 
-fn database_logging_fields(
+pub(crate) fn standard_attributes(
 	standard_attributes: Option<&crate::RawStandardAttributes>,
 ) -> anyhow::Result<LoggingFields> {
 	let add = [
@@ -620,6 +734,10 @@ fn database_logging_fields(
 			standard_attributes
 				.and_then(|attributes| attributes.group.clone())
 				.unwrap_or_else(|| DEFAULT_UI_GROUP_ATTRIBUTE.to_string()),
+		),
+		(
+			"agentgateway.session".to_string(),
+			"request.agent.session".to_string(),
 		),
 	];
 
@@ -637,11 +755,70 @@ fn database_logging_fields(
 		),
 	})
 }
+pub(crate) fn session_attribute(
+	standard_attributes: Option<&crate::RawStandardAttributes>,
+) -> anyhow::Result<Option<Arc<cel::Expression>>> {
+	let Some(session) = standard_attributes.and_then(|attributes| attributes.session.as_ref()) else {
+		return Ok(None);
+	};
+	Ok(Some(Arc::new(cel::Expression::new_strict(session)?)))
+}
+
+#[cfg(test)]
+thread_local! {
+	static TEST_ENV: std::cell::RefCell<Option<std::collections::HashMap<String, String>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Replaces the environment seen by config parsing on the current thread until dropped, so tests
+/// can cover env-driven config without mutating the process env other tests read concurrently.
+#[cfg(test)]
+struct TestEnv;
+
+#[cfg(test)]
+impl TestEnv {
+	fn set(vars: &[(&str, &str)]) -> Self {
+		let vars = vars
+			.iter()
+			.map(|(k, v)| (k.to_string(), v.to_string()))
+			.collect();
+		TEST_ENV.set(Some(vars));
+		TestEnv
+	}
+}
+
+#[cfg(test)]
+impl Drop for TestEnv {
+	fn drop(&mut self) {
+		TEST_ENV.set(None);
+	}
+}
+
+fn env_var(key: &str) -> Result<String, env::VarError> {
+	#[cfg(test)]
+	if let Some(res) = TEST_ENV.with_borrow(|vars| {
+		vars
+			.as_ref()
+			.map(|vars| vars.get(key).cloned().ok_or(env::VarError::NotPresent))
+	}) {
+		return res;
+	}
+	env::var(key)
+}
+
+fn env_vars() -> Vec<(String, String)> {
+	#[cfg(test)]
+	if let Some(vars) = TEST_ENV.with_borrow(|vars| vars.clone()) {
+		return vars.into_iter().collect();
+	}
+	env::vars().collect()
+}
+
 fn parse<T: FromStr>(env: &str) -> anyhow::Result<Option<T>>
 where
 	<T as FromStr>::Err: ToString,
 {
-	match env::var(env) {
+	match env_var(env) {
 		Ok(val) => val
 			.parse()
 			.map(|v| Some(v))
@@ -675,6 +852,25 @@ fn parse_dynamic_ca_cert_cache_config() -> anyhow::Result<crate::DynamicCaCertCa
 		anyhow::bail!("invalid env var DYNAMIC_CA_CERT_CACHE_CAPACITY=0 (must be greater than 0)");
 	}
 	Ok(crate::DynamicCaCertCacheConfig { ttl, capacity })
+}
+
+fn parse_dynamic_backend_blocked_cidrs() -> anyhow::Result<Vec<IpNet>> {
+	let mut cidrs = crate::defaults::dynamic_backend_blocked_cidrs();
+	let Some(value) = parse::<String>(DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV)? else {
+		return Ok(cidrs);
+	};
+	for cidr in value
+		.split(',')
+		.map(str::trim)
+		.filter(|cidr| !cidr.is_empty())
+	{
+		cidrs.push(cidr.parse().map_err(|error| {
+			anyhow::anyhow!(
+				"invalid env var {DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV}={value} ({cidr}: {error})"
+			)
+		})?);
+	}
+	Ok(cidrs)
 }
 
 pub fn empty_to_none<A: AsRef<str>>(inp: Option<A>) -> Option<A> {
@@ -729,7 +925,7 @@ fn parse_worker_threads(cfg: Option<StringOrInt>) -> anyhow::Result<usize> {
 fn parse_otlp_headers(
 	env_key: &str,
 ) -> anyhow::Result<Option<std::collections::HashMap<String, String>>> {
-	match env::var(env_key) {
+	match env_var(env_key) {
 		Ok(raw) => {
 			let s = raw.trim();
 			if s.starts_with('{') {
@@ -758,7 +954,7 @@ fn parse_otlp_headers(
 }
 
 fn parse_otlp_protocol(env_key: &str) -> anyhow::Result<Option<trc::Protocol>> {
-	match env::var(env_key) {
+	match env_var(env_key) {
 		Ok(raw) => {
 			let protocol = match raw.trim().trim_matches('"').to_ascii_lowercase().as_str() {
 				"grpc" => trc::Protocol::Grpc,
@@ -893,7 +1089,7 @@ fn get_cpu_count() -> anyhow::Result<usize> {
 fn parse_headers(prefix: &str) -> Result<Vec<(String, String)>, anyhow::Error> {
 	let mut headers = Vec::new();
 
-	for (key, value) in env::vars() {
+	for (key, value) in env_vars() {
 		let stripped_key: Option<&str> = key.strip_prefix(prefix);
 		match stripped_key {
 			Some(stripped_key) => {
@@ -918,13 +1114,20 @@ fn parse_headers(prefix: &str) -> Result<Vec<(String, String)>, anyhow::Error> {
 	Ok(headers)
 }
 
+// tokio Mutex so async tests can hold the guard across an await without tripping
+// clippy::await_holding_lock (denied in CI).
 #[cfg(test)]
-static ENV_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
-	std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+static ENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+	std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[cfg(test)]
-pub(crate) fn lock_env_for_tests() -> std::sync::MutexGuard<'static, ()> {
-	ENV_LOCK.lock().expect("env mutex poisoned")
+pub(crate) fn lock_env_for_tests() -> tokio::sync::MutexGuard<'static, ()> {
+	ENV_LOCK.blocking_lock()
+}
+
+#[cfg(test)]
+pub(crate) async fn lock_env_for_tests_async() -> tokio::sync::MutexGuard<'static, ()> {
+	ENV_LOCK.lock().await
 }
 
 #[cfg(test)]
@@ -1003,6 +1206,85 @@ mod parse_headers_tests {
 	}
 }
 
+/// Generates and persists a session key when none is configured, so MCP sessions are encrypted
+/// by default. In hybrid mode the key is shared through the database; in file mode it is written
+/// back to `config.session.key` in the config file.
+pub async fn ensure_session_key(
+	config: &mut Config,
+	config_source: Option<&ConfigSource>,
+	store: Option<&crate::config_store::ConfigResourceStore>,
+) -> anyhow::Result<()> {
+	if !config.session_key_unset {
+		return Ok(());
+	}
+	let key = match (store, config_source) {
+		(Some(store), _) => Some(store.session_key().await?),
+		(None, Some(ConfigSource::File(path))) if config.storage.mode == ConfigStoreMode::File => {
+			match persist_session_key(path).await {
+				Ok(key) => Some(key),
+				Err(err) => {
+					warn!(?err, path = %path.display(), "failed to write generated session key");
+					None
+				},
+			}
+		},
+		_ => None,
+	};
+	match key {
+		Some(key) => {
+			config.session_encoder =
+				crate::http::sessionpersistence::Encoder::aes(&key).ctx("invalid generated session key")?;
+		},
+		None => warn!(
+			"no session key configured; MCP session IDs are not encrypted. Set SESSION_KEY or config.session.key"
+		),
+	}
+	Ok(())
+}
+
+async fn persist_session_key(path: &Path) -> anyhow::Result<String> {
+	let key = crate::config_store::generate_session_key()?;
+	let current = fs_err::tokio::read_to_string(path).await?;
+	let mut document = yaml_serde_edit::YamlObject::<serde_json::Value>::parse(&current)?;
+	let mut cfg = document.get().clone();
+	let section = cfg
+		.as_object_mut()
+		.context("config file must be an object")?
+		.entry("config")
+		.or_insert(serde_json::Value::Null);
+	if section.is_null() {
+		*section = serde_json::json!({});
+	}
+	section
+		.as_object_mut()
+		.context("config.config must be an object")?
+		.insert("session".to_string(), serde_json::json!({ "key": key }));
+	let content = match document.set(cfg.clone()) {
+		Ok(()) => document.get_string().to_owned(),
+		Err(yaml_serde_edit::Error::RoundTrip) => crate::yaml::to_string(&cfg)?,
+		Err(e) => return Err(e.into()),
+	};
+	let content = content
+		.lines()
+		.map(|line| {
+			if line.contains(&key) {
+				let indent = &line[..line.len() - line.trim_start().len()];
+				format!(
+					"{indent}# Auto-generated by agentgateway to encode session IDs. Changing it invalidates existing sessions.\n{line}\n"
+				)
+			} else {
+				format!("{line}\n")
+			}
+		})
+		.collect::<String>();
+	fs_err::tokio::write(path, content).await?;
+	info!(
+		path = %path.display(),
+		"generated a session key and wrote it to config.session.key; we recommend setting SESSION_KEY instead"
+	);
+	Ok(key)
+}
+
 #[cfg(test)]
 mod tests {
 	use std::env;
@@ -1010,7 +1292,7 @@ mod tests {
 
 	use super::*;
 
-	fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+	fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
 		lock_env_for_tests()
 	}
 
@@ -1098,12 +1380,13 @@ mod tests {
 
 	#[test]
 	fn tracing_accepts_standard_otlp_env_vars() {
-		let _env_lock = lock_env();
-		let _endpoint = TempEnvVar::set(
-			"OTEL_EXPORTER_OTLP_ENDPOINT",
-			"http://collector.example:4318",
-		);
-		let _protocol = TempEnvVar::set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf");
+		let _env = TestEnv::set(&[
+			(
+				"OTEL_EXPORTER_OTLP_ENDPOINT",
+				"http://collector.example:4318",
+			),
+			("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+		]);
 
 		let config = parse_config(
 			r#"
@@ -1126,20 +1409,20 @@ config:
 
 	#[test]
 	fn tracing_prefers_signal_specific_otlp_env_vars() {
-		let _env_lock = lock_env();
-		let _endpoint = TempEnvVar::set(
-			"OTEL_EXPORTER_OTLP_ENDPOINT",
-			"http://collector.example:4318",
-		);
-		let _traces_endpoint = TempEnvVar::set(
-			"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-			"http://traces.example:4318/custom/traces",
-		);
-		let _headers = TempEnvVar::set("OTEL_EXPORTER_OTLP_HEADERS", "authorization=general");
-		let _traces_headers =
-			TempEnvVar::set("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=traces");
-		let _protocol = TempEnvVar::set("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc");
-		let _traces_protocol = TempEnvVar::set("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf");
+		let _env = TestEnv::set(&[
+			(
+				"OTEL_EXPORTER_OTLP_ENDPOINT",
+				"http://collector.example:4318",
+			),
+			(
+				"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+				"http://traces.example:4318/custom/traces",
+			),
+			("OTEL_EXPORTER_OTLP_HEADERS", "authorization=general"),
+			("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "authorization=traces"),
+			("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+			("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf"),
+		]);
 
 		let config = parse_config(
 			r#"
@@ -1166,16 +1449,17 @@ config:
 
 	#[test]
 	fn tracing_prefers_legacy_otlp_env_vars() {
-		let _env_lock = lock_env();
-		let _legacy_endpoint = TempEnvVar::set("OTLP_ENDPOINT", "http://legacy.example:4317");
-		let _standard_endpoint = TempEnvVar::set(
-			"OTEL_EXPORTER_OTLP_ENDPOINT",
-			"http://collector.example:4318",
-		);
-		let _legacy_headers = TempEnvVar::set("OTLP_HEADERS", "authorization=legacy");
-		let _standard_headers = TempEnvVar::set("OTEL_EXPORTER_OTLP_HEADERS", "authorization=standard");
-		let _legacy_protocol = TempEnvVar::set("OTLP_PROTOCOL", "grpc");
-		let _standard_protocol = TempEnvVar::set("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf");
+		let _env = TestEnv::set(&[
+			("OTLP_ENDPOINT", "http://legacy.example:4317"),
+			(
+				"OTEL_EXPORTER_OTLP_ENDPOINT",
+				"http://collector.example:4318",
+			),
+			("OTLP_HEADERS", "authorization=legacy"),
+			("OTEL_EXPORTER_OTLP_HEADERS", "authorization=standard"),
+			("OTLP_PROTOCOL", "grpc"),
+			("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+		]);
 
 		let config = parse_config(
 			r#"
@@ -1197,6 +1481,43 @@ config:
 			Some(&"legacy".to_string())
 		);
 		assert_eq!(tracing.protocol, trc::Protocol::Grpc);
+	}
+
+	#[test]
+	fn min_termination_deadline_clamps_to_max() {
+		let _env_lock = lock_env();
+
+		let config = parse_config(
+			r#"
+config:
+  connectionMinTerminationDeadline: 10s
+  connectionTerminationDeadline: 5s
+"#
+			.to_string(),
+			None,
+		)
+		.unwrap();
+
+		assert_eq!(config.termination_max_deadline, Duration::from_secs(5));
+		assert_eq!(config.termination_min_deadline, Duration::from_secs(5));
+	}
+
+	#[test]
+	fn min_termination_deadline_clamps_to_derived_max() {
+		let _env_lock = lock_env();
+
+		let config = parse_config(
+			r#"
+config:
+  connectionMinTerminationDeadline: 10s
+"#
+			.to_string(),
+			None,
+		)
+		.unwrap();
+
+		assert_eq!(config.termination_max_deadline, Duration::from_secs(5));
+		assert_eq!(config.termination_min_deadline, Duration::from_secs(5));
 	}
 
 	#[test]
@@ -1222,6 +1543,313 @@ config:
 	}
 
 	#[test]
+	fn storage_defaults_to_file_mode() {
+		let _env_lock = lock_env();
+		let config = parse_config("{}".to_string(), None).expect("config should parse");
+
+		assert_eq!(config.storage.mode, ConfigStoreMode::File);
+		assert!(config.database.is_none());
+	}
+
+	#[test]
+	fn xds_headers_are_loaded_from_environment() {
+		let _env = TestEnv::set(&[
+			("XDS_ADDRESS", "http://127.0.0.1:15010"),
+			("NAMESPACE", "default"),
+			("GATEWAY", "agentgateway"),
+			("XDS_HEADER_X_ISTIO_REVISION", "canary"),
+			("XDS_HEADER_X_TENANT", "team-a"),
+		]);
+
+		let config = parse_config("{}".to_string(), None).expect("config should parse");
+
+		assert!(
+			config
+				.xds
+				.headers
+				.contains(&("x-istio-revision".to_string(), "canary".to_string()))
+		);
+		assert!(
+			config
+				.xds
+				.headers
+				.contains(&("x-tenant".to_string(), "team-a".to_string()))
+		);
+	}
+
+	#[test]
+	fn storage_hybrid_uses_shared_database_url() {
+		let _env_lock = lock_env();
+		let config = parse_config(
+			r#"
+config:
+  database:
+    url: "sqlite::memory:"
+  storage:
+    mode: hybrid
+"#
+			.to_string(),
+			None,
+		)
+		.expect("hybrid config should parse with primary database");
+
+		assert_eq!(config.storage.mode, ConfigStoreMode::Hybrid);
+		assert_eq!(
+			config.database.as_ref().map(|db| db.url.as_str()),
+			Some("sqlite::memory:")
+		);
+		assert_eq!(
+			config.logging.database.as_ref().map(|db| db.url.as_str()),
+			Some("sqlite::memory:")
+		);
+		assert_eq!(config.database.as_ref(), config.logging.database.as_ref());
+
+		let err = parse_config(
+			r#"
+config:
+  storage:
+    mode: hybrid
+"#
+			.to_string(),
+			None,
+		)
+		.expect_err("hybrid config without database should fail");
+
+		assert!(
+			err
+				.to_string()
+				.contains("config.storage.mode=hybrid requires config.database.url"),
+			"unexpected error: {err}"
+		);
+
+		let err = parse_config(
+			r#"
+config:
+  logging:
+    database:
+      url: "sqlite::memory:"
+  storage:
+    mode: hybrid
+"#
+			.to_string(),
+			None,
+		)
+		.expect_err("hybrid config should require top-level database");
+
+		assert!(
+			err
+				.to_string()
+				.contains("config.storage.mode=hybrid requires config.database.url"),
+			"unexpected error: {err}"
+		);
+	}
+
+	#[test]
+	fn primary_and_logging_databases_can_differ() {
+		let _env_lock = lock_env();
+		let config = parse_config(
+			r#"
+config:
+  database:
+    url: "postgres://config.example/database"
+    maxConnections: 7
+  logging:
+    database:
+      url: "postgres://logs.example/database"
+      maxConnections: 11
+  storage:
+    mode: hybrid
+"#
+			.to_string(),
+			None,
+		)
+		.expect("config should preserve both databases");
+
+		let database = config.database.as_ref().expect("primary database");
+		let logging_database = config.logging.database.as_ref().expect("logging database");
+		assert_eq!(database.url, "postgres://config.example/database");
+		assert_eq!(database.max_connections, Some(7));
+		assert_eq!(logging_database.url, "postgres://logs.example/database");
+		assert_eq!(logging_database.max_connections, Some(11));
+		assert_ne!(database, logging_database);
+	}
+
+	#[test]
+	fn legacy_logging_database_does_not_become_primary_database() {
+		let _env_lock = lock_env();
+		let config = parse_config(
+			r#"
+config:
+  logging:
+    database:
+      url: "sqlite::memory:"
+"#
+			.to_string(),
+			None,
+		)
+		.expect("legacy logging database should parse");
+
+		assert!(config.database.is_none());
+		assert_eq!(
+			config.logging.database.as_ref().map(|db| db.url.as_str()),
+			Some("sqlite::memory:")
+		);
+	}
+
+	const PRIMARY: &str = "postgres://config.example/database";
+	const LOGS: &str = "postgres://logs.example/database";
+
+	/// How `config.logging.database` resolves; `config` is the `config:` section in YAML flow style.
+	/// `expected` is the resulting request log database (url, maxConnections), or None for no store.
+	#[rstest::rstest]
+	// enabled: false turns the store off, ignoring (and not validating) its other settings.
+	#[case::disabled_with_url(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {enabled: false, url: "postgres://logs.example/database", maxConnections: 3}}}"#,
+		None
+	)]
+	#[case::disabled_without_url(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {enabled: false}}}"#,
+		None
+	)]
+	#[case::disabled_ignores_invalid_settings(
+		r#"{logging: {database: {enabled: false, url: "", maxConnections: 0}}}"#,
+		None
+	)]
+	// An explicit url is used as is, whether enabled is unset or true.
+	#[case::explicit_url(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {url: "postgres://logs.example/database", maxConnections: 3}}}"#,
+		Some((LOGS, Some(3)))
+	)]
+	#[case::explicit_url_enabled(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {enabled: true, url: "postgres://logs.example/database", maxConnections: 3}}}"#,
+		Some((LOGS, Some(3)))
+	)]
+	#[case::explicit_url_without_primary(
+		r#"{logging: {database: {url: "sqlite::memory:"}}}"#,
+		Some(("sqlite::memory:", None))
+	)]
+	// Without a url, the store falls back to the primary database, however the block is written.
+	#[case::fallback_missing(
+		r#"{database: {url: "postgres://config.example/database"}}"#,
+		Some((PRIMARY, None))
+	)]
+	#[case::fallback_bare_key(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: }}"#,
+		Some((PRIMARY, None))
+	)]
+	#[case::fallback_null(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: null}}"#,
+		Some((PRIMARY, None))
+	)]
+	#[case::fallback_empty(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {}}}"#,
+		Some((PRIMARY, None))
+	)]
+	#[case::fallback_enabled(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {enabled: true}}}"#,
+		Some((PRIMARY, None))
+	)]
+	#[case::fallback_null_max_connections(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {maxConnections: null}}}"#,
+		Some((PRIMARY, None))
+	)]
+	// With nothing to fall back to, an unset enabled means no store.
+	#[case::no_database_bare_key(r#"{logging: {database: }}"#, None)]
+	#[case::no_database_empty(r#"{logging: {database: {}}}"#, None)]
+	// Surrounding whitespace is trimmed: a leading space must not defeat postgres:// detection, and
+	// a trailing newline (common in file-backed Secrets) keeps working.
+	#[case::trims_primary_url(
+		r#"{database: {url: " postgres://config.example/database"}}"#,
+		Some((PRIMARY, None))
+	)]
+	#[case::trims_logging_url(
+		r#"{logging: {database: {url: "postgres://logs.example/database\n"}}}"#,
+		Some((LOGS, None))
+	)]
+	fn logging_database_resolves(
+		#[case] config: &str,
+		#[case] expected: Option<(&str, Option<u32>)>,
+	) {
+		let _env_lock = lock_env();
+		let config = parse_config(format!("config: {config}"), None).expect("config should parse");
+		let resolved = config
+			.logging
+			.database
+			.as_ref()
+			.map(|db| (db.url.as_str(), db.max_connections));
+		assert_eq!(resolved, expected);
+		// Falling back reuses the primary settings exactly, so run.rs shares its pool.
+		if expected.is_some_and(|(url, _)| url == PRIMARY) {
+			assert_eq!(config.logging.database, config.database);
+		}
+	}
+
+	/// Database settings that fail to parse; `config` is the `config:` section in YAML flow style.
+	#[rstest::rstest]
+	#[case::blank_primary_url(r#"{database: {url: "  "}}"#, "config.database.url must not be empty")]
+	#[case::blank_logging_url(
+		r#"{logging: {database: {url: ""}}}"#,
+		"config.logging.database.url must not be empty"
+	)]
+	#[case::zero_primary_pool(
+		r#"{database: {url: "sqlite::memory:", maxConnections: 0}}"#,
+		"config.database.maxConnections must be greater than zero"
+	)]
+	#[case::zero_logging_pool(
+		r#"{logging: {database: {url: "sqlite::memory:", maxConnections: 0}}}"#,
+		"config.logging.database.maxConnections must be greater than zero"
+	)]
+	#[case::postgres_hybrid_pool_too_small(
+		r#"{database: {url: "postgres://database.example/database", maxConnections: 1}, storage: {mode: hybrid}}"#,
+		"maxConnections must be at least 2 for PostgreSQL hybrid storage"
+	)]
+	// maxConnections without a url would open a second pool to the primary database.
+	#[case::max_connections_without_url(
+		r#"{database: {url: "postgres://config.example/database"}, logging: {database: {maxConnections: 3}}}"#,
+		"config.logging.database.maxConnections requires config.logging.database.url"
+	)]
+	#[case::enabled_without_any_database(
+		r#"{logging: {database: {enabled: true}}}"#,
+		"config.logging.database.enabled=true requires config.logging.database.url or config.database.url"
+	)]
+	// A malformed value is reported as that field's type error, in any key order and even when the
+	// store is disabled.
+	#[case::malformed_max_connections(
+		r#"{logging: {database: {url: "postgres://logs.example/database", maxConnections: many}}}"#,
+		"maxConnections: invalid type"
+	)]
+	#[case::malformed_max_connections_first(
+		r#"{logging: {database: {maxConnections: many, url: "postgres://logs.example/database"}}}"#,
+		"maxConnections: invalid type"
+	)]
+	#[case::malformed_max_connections_disabled(
+		r#"{logging: {database: {enabled: false, maxConnections: many}}}"#,
+		"maxConnections: invalid type"
+	)]
+	fn database_config_rejected(#[case] config: &str, #[case] expected_err: &str) {
+		let _env_lock = lock_env();
+		let err = parse_config(format!("config: {config}"), None).expect_err("config should fail");
+		let err = format!("{err:#}");
+		assert!(err.contains(expected_err), "{err}");
+	}
+
+	#[test]
+	fn logging_database_url_is_redacted() {
+		let _env_lock = lock_env();
+		let config = parse_config(
+			r#"config: {logging: {database: {url: "postgres://user:secret@logs.example/database"}}}"#
+				.to_string(),
+			None,
+		)
+		.expect("config should parse");
+		let dumped = serde_json::to_string(&config.logging).expect("logging config serializes");
+		assert!(
+			!dumped.contains("secret"),
+			"url should be redacted: {dumped}"
+		);
+	}
+
+	#[test]
 	fn dynamic_ca_cert_cache_uses_defaults_without_env() {
 		let _env_lock = lock_env();
 		let defaults = crate::DynamicCaCertCacheConfig::default();
@@ -1233,9 +1861,10 @@ config:
 
 	#[test]
 	fn dynamic_ca_cert_cache_uses_config_env_overrides() {
-		let _env_lock = lock_env();
-		let _ttl = TempEnvVar::set("DYNAMIC_CA_CERT_CACHE_TTL", "2m");
-		let _capacity = TempEnvVar::set("DYNAMIC_CA_CERT_CACHE_CAPACITY", "17");
+		let _env = TestEnv::set(&[
+			("DYNAMIC_CA_CERT_CACHE_TTL", "2m"),
+			("DYNAMIC_CA_CERT_CACHE_CAPACITY", "17"),
+		]);
 
 		let config = parse_config("{}".to_string(), None).expect("config should parse");
 
@@ -1245,8 +1874,7 @@ config:
 
 	#[test]
 	fn dynamic_ca_cert_cache_rejects_zero_capacity() {
-		let _env_lock = lock_env();
-		let _capacity = TempEnvVar::set("DYNAMIC_CA_CERT_CACHE_CAPACITY", "0");
+		let _env = TestEnv::set(&[("DYNAMIC_CA_CERT_CACHE_CAPACITY", "0")]);
 
 		let err = parse_config("{}".to_string(), None).expect_err("zero capacity should fail");
 
@@ -1259,15 +1887,36 @@ config:
 	}
 
 	#[test]
-	fn session_key_env_overrides_inline_session_config() {
-		let _env_lock = lock_env();
+	fn dynamic_backend_blocked_cidrs_use_defaults_and_env_additions() {
+		{
+			let _env = TestEnv::set(&[(DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV, "10.0.0.0/8, fd42::/16")]);
+			let config = parse_config("{}".to_string(), None).expect("config should parse");
+			for ip in ["127.0.0.1", "fd00:ec2::254", "10.1.2.3", "fd42::123"] {
+				let ip = ip.parse::<std::net::IpAddr>().unwrap();
+				assert!(
+					config
+						.backend
+						.dynamic_backend_blocked_cidrs
+						.iter()
+						.any(|cidr| cidr.contains(&ip))
+				);
+			}
+		}
 
+		let _env = TestEnv::set(&[(DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV, "not-a-cidr")]);
+		let error = parse_config("{}".to_string(), None).expect_err("invalid CIDR should fail");
+		assert!(
+			error
+				.to_string()
+				.contains(DYNAMIC_BACKEND_BLOCKED_CIDRS_ENV)
+		);
+	}
+
+	#[test]
+	fn session_key_env_overrides_inline_session_config() {
 		let env_key = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 		let inline_key = "f1e1d1c1b1a1918171615141312111000f0e0d0c0b0a09080706050403020100";
-
-		unsafe {
-			env::set_var("SESSION_KEY", env_key);
-		}
+		let _env = TestEnv::set(&[("SESSION_KEY", env_key)]);
 
 		let config = parse_config(
 			format!(
@@ -1297,10 +1946,85 @@ config:
 		assert!(
 			crate::http::sessionpersistence::SessionState::decode(&encoded, &inline_encoder).is_err()
 		);
+	}
 
+	#[test]
+	fn expands_environment_variables_in_config() {
+		let _env_lock = lock_env();
+		let _network = TempEnvVar::set("TEST_EXPAND_NETWORK", "expanded-network");
+
+		let config = parse_config(
+			r#"
+config:
+  network: "${TEST_EXPAND_NETWORK}"
+"#
+			.to_string(),
+			None,
+		)
+		.expect("config should parse");
+
+		assert_eq!(config.network.as_str(), "expanded-network");
+	}
+
+	#[test]
+	fn expands_environment_variables_with_default_values() {
+		let _env_lock = lock_env();
 		unsafe {
-			env::remove_var("SESSION_KEY");
+			env::remove_var("TEST_EXPAND_UNSET");
 		}
+
+		let config = parse_config(
+			r#"
+config:
+  network: "${TEST_EXPAND_UNSET:-fallback-network}"
+"#
+			.to_string(),
+			None,
+		)
+		.expect("config should parse");
+
+		assert_eq!(config.network.as_str(), "fallback-network");
+	}
+
+	#[test]
+	fn does_not_expand_schema_comment() {
+		let _env_lock = lock_env();
+
+		// The schema comment contains a `$schema` token that must not be treated as a variable.
+		let config = parse_config(
+			r#"# yaml-language-server: $schema=https://example.com/schema.json
+config:
+  network: "static-network"
+"#
+			.to_string(),
+			None,
+		)
+		.expect("config with schema comment should parse");
+
+		assert_eq!(config.network.as_str(), "static-network");
+	}
+
+	#[test]
+	fn errors_on_unset_environment_variable() {
+		let _env_lock = lock_env();
+		unsafe {
+			env::remove_var("TEST_EXPAND_MISSING");
+		}
+
+		let err = parse_config(
+			r#"
+config:
+  network: "${TEST_EXPAND_MISSING}"
+"#
+			.to_string(),
+			None,
+		)
+		.expect_err("unset variable should fail expansion");
+
+		assert!(
+			err.to_string().contains("environment variable not found"),
+			"unexpected error: {err}"
+		);
 	}
 
 	#[test]
@@ -1403,22 +2127,37 @@ config:
 
 	#[test]
 	fn session_key_env_enables_aes_session_encoder() {
-		let _env_lock = lock_env();
-
 		let session_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
-
-		unsafe {
-			env::set_var("SESSION_KEY", session_key);
-		}
+		let _env = TestEnv::set(&[("SESSION_KEY", session_key)]);
 
 		let config = parse_config("{}".to_string(), None).expect("config should parse");
 		assert!(matches!(
 			config.session_encoder,
 			crate::http::sessionpersistence::Encoder::Aes(_)
 		));
+	}
 
-		unsafe {
-			env::remove_var("SESSION_KEY");
-		}
+	#[test]
+	fn spiffe_disabled_without_endpoint() {
+		let _env = lock_env();
+		let config = parse_config("{}".to_string(), None).expect("config should parse");
+		assert!(
+			config.spiffe.is_none(),
+			"SPIFFE must be disabled when no socket is configured"
+		);
+	}
+
+	#[test]
+	fn spiffe_enabled_from_raw_endpoint_field() {
+		let _env = lock_env();
+		let config = parse_config(
+			"config:\n  spiffe:\n    endpoint: unix:///run/spire/agent.sock\n".to_string(),
+			None,
+		)
+		.expect("config should parse");
+		let spiffe = config
+			.spiffe
+			.expect("spiffe.endpoint should enable the SPIFFE Workload API");
+		assert_eq!(spiffe.endpoint, "unix:///run/spire/agent.sock");
 	}
 }

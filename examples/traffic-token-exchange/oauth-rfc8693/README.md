@@ -1,15 +1,15 @@
-# RFC 8693 token exchange (`backendAuth.oauth`)
+# RFC 8693 token exchange (`backendAuth.oauthTokenExchange`)
 
-The `backendAuth.oauth` policy makes the gateway exchange the inbound user
-credential for a per-upstream token at an OAuth authorization server before
-forwarding the request. This example runs the default grant — **RFC 8693 token
-exchange** — against Keycloak: the inbound token is sent as `subject_token`,
-and the response token is forwarded upstream.
+The `backendAuth.oauthTokenExchange` policy makes the gateway exchange the
+inbound user credential for a per-upstream token at an OAuth authorization
+server before forwarding the request. This example runs the default grant —
+**RFC 8693 token exchange** — against Keycloak: the inbound token is sent as
+`subject_token`, and the response token is forwarded upstream.
 
 The sibling [`extauthz`](../extauthz/README.md) example reaches the same goal a
 different way — building the token request by hand with `extAuthz` + CEL. Use
-`backendAuth.oauth` when you want the built-in policy rather than a
-hand-written request. For the **RFC 7523 JWT bearer** grant (`grantType:
+`backendAuth.oauthTokenExchange` when you want the built-in policy rather than
+a hand-written request. For the **RFC 7523 JWT bearer** grant (`grantType:
 jwtBearer`, including Microsoft Entra on-behalf-of), see
 [`jwt-authz-grant`](../jwt-authz-grant/README.md).
 
@@ -59,6 +59,9 @@ curl -s http://localhost:3000/exchange -H "authorization: Bearer $SUBJECT_TOKEN"
 The gateway POSTs to Keycloak's token endpoint as the confidential client
 `requester-client` (`clientSecretBasic`), exchanging the user's token for one
 scoped to `audience=target-client`, and forwards *that* token upstream.
+For RFC 8693 token exchange, the gateway sends
+`requested_token_type=urn:ietf:params:oauth:token-type:access_token` unless you
+configure a different `requestedTokenType`.
 
 Decoded result (inbound vs forwarded):
 
@@ -90,15 +93,42 @@ Edit `config.yaml` and re-`curl` (hot-reloaded):
   puts the exchanged token in a custom header instead of `Authorization`.
 - **Client auth method** — flip `clientSecretBasic` ↔ `clientSecretPost` and watch
   the credentials move between the `Authorization` header and the form body.
-- **Caching** — `cache: { inMemory: { maxEntries: 0 } }` disables caching so every
+- **Caching** — `cache: { maxEntries: 0 }` disables caching so every
   request hits the token endpoint; otherwise tokens are cached per request
   (subject + type + actor + extra params), TTL capped by the subject JWT `exp`.
+  `cache: { defaultTtl: 60s }` sets the TTL used when the token endpoint omits
+  `expires_in` (default `300s`).
 - **Delegation** — add `actorToken: { source: { header: { name: x-actor-token } }, tokenType: ... }`
   to emit `actor_token` / `actor_token_type` (RFC 8693 delegation; the source
   must be set explicitly).
 - **Custom subject source** — `subjectToken: { source: { ... }, tokenType: ... }`
   to read the subject from a non-default header, query param, cookie, or CEL
   expression.
+- **Validated JWT subject** — validate the inbound bearer token at the route,
+  then read that validated token explicitly during backend token exchange:
+
+  ```yaml
+  routes:
+  - name: token-exchange
+    matches:
+    - path:
+        pathPrefix: /exchange
+    policies:
+      jwtAuth:
+        issuer: https://idp.example.com
+        audiences: [example-api]
+        jwks:
+          url: https://idp.example.com/.well-known/jwks.json
+    backends:
+    - host: localhost:18080
+      policies:
+        backendAuth:
+          oauthTokenExchange:
+            # host, path, clientAuth, and audiences as above...
+            subjectToken:
+              source:
+                expression: jwt.rawToken.unredacted()
+  ```
 
 ## Cleanup
 

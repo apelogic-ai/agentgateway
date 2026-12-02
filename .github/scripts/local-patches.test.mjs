@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { localPatches, patchReport, versionsIn } from "./local-patches.mjs";
+import { LOCKFILES, localPatches, patchReport, versionsIn } from "./local-patches.mjs";
 
 const CARGO = `[[package]]
 name = "rustls"
@@ -25,12 +25,46 @@ require (
 
 require golang.org/x/crypto v0.44.0
 `;
-const NPM = JSON.stringify({ lockfileVersion: 3, packages: {
-  "": { name: "ui" },
-  "node_modules/fast-uri": { version: "3.1.9" },
-  "node_modules/ajv/node_modules/fast-uri": { version: "3.0.1" },
-  "node_modules/nanoid": { version: "3.3.18" },
-} });
+// pnpm lockfile version 9, as ui/ lays it out: overrides, importers, packages (name@version) and snapshots (with
+// peer suffixes). Only the package entries and snapshots name installed versions.
+const PNPM = `lockfileVersion: '9.0'
+
+overrides:
+  ajv>fast-uri: 3.1.9
+
+importers:
+
+  .:
+    dependencies:
+      nanoid:
+        specifier: '=3.3.18'
+        version: 3.3.18
+
+packages:
+
+  '@babel/traverse@7.29.0':
+    resolution: {integrity: sha512-x}
+
+  fast-uri@3.0.1:
+    resolution: {integrity: sha512-y}
+
+  fast-uri@3.1.9:
+    resolution: {integrity: sha512-z}
+
+  fast-uri-extra@9.9.9:
+    resolution: {integrity: sha512-w}
+
+  nanoid@3.3.18:
+    resolution: {integrity: sha512-v}
+
+snapshots:
+
+  '@babel/traverse@7.29.0': {}
+
+  fast-uri@3.1.9: {}
+
+  '@vitejs/plugin-react@6.1.2(vite@8.3.4(fast-uri@1.0.0))': {}
+`;
 
 describe("reading local patches from pull request descriptions", () => {
   it("reads every local-patch line, one per advisory, newest first", () => {
@@ -61,22 +95,27 @@ describe("reading package versions from lockfiles", () => {
     assert.deepEqual(versionsIn("go.mod", GOMOD, "golang.org/x/text"), ["v0.30.0"]);
   });
 
-  it("reads every installed copy of a package in package-lock.json", () => {
-    assert.deepEqual(versionsIn("ui/package-lock.json", NPM, "fast-uri"), ["3.0.1", "3.1.9"]);
-    assert.deepEqual(versionsIn("ui/package-lock.json", "not json", "fast-uri"), []);
+  it("reads every installed copy of a package in pnpm-lock.yaml, scoped or not", () => {
+    assert.deepEqual(versionsIn("ui/pnpm-lock.yaml", PNPM, "fast-uri"), ["3.0.1", "3.1.9"]);
+    assert.deepEqual(versionsIn("ui/pnpm-lock.yaml", PNPM, "@babel/traverse"), ["7.29.0"]);
+    assert.deepEqual(versionsIn("ui/pnpm-lock.yaml", PNPM, "absent"), []);
+  });
+
+  it("reads ui/pnpm-lock.yaml, where upstream keeps the ui lockfile", () => {
+    assert.ok(LOCKFILES.includes("ui/pnpm-lock.yaml"));
   });
 });
 
 describe("reporting local patches after a merge", () => {
-  const files = (cargo, gomod, npm) => ({ "Cargo.lock": cargo, "go.mod": gomod, "ui/package-lock.json": npm });
+  const files = (cargo, gomod, pnpm) => ({ "Cargo.lock": cargo, "go.mod": gomod, "ui/pnpm-lock.yaml": pnpm });
 
   it("retires a patch when the merged tree uses upstream's versions of the package, and keeps it otherwise", () => {
     const patches = [
       { pr: 12, advisory: "RUSTSEC-2026-0285", packageName: "rustls", version: "0.23.45" },
       { pr: 7, advisory: "GHSA-v2hh-gcrm-f6hx", packageName: "fast-uri", version: "3.1.4" },
     ];
-    const upstream = files(CARGO, GOMOD, NPM);
-    const merged = files(CARGO, GOMOD, NPM.replace("3.1.9", "3.1.4"));
+    const upstream = files(CARGO, GOMOD, PNPM);
+    const merged = files(CARGO, GOMOD, PNPM.replaceAll("fast-uri@3.1.9", "fast-uri@3.1.4"));
     const report = patchReport(patches, merged, upstream);
     assert.deepEqual(report.retired.map(({ advisory }) => advisory), ["RUSTSEC-2026-0285"]);
     assert.deepEqual(report.kept.map(({ advisory }) => advisory), ["GHSA-v2hh-gcrm-f6hx"]);
@@ -86,12 +125,12 @@ describe("reporting local patches after a merge", () => {
 
   it("keeps a patch for a package upstream doesn't have at all", () => {
     const patches = [{ pr: 3, advisory: "GO-2026-1", packageName: "example.com/gone", version: "v1.0.0" }];
-    const report = patchReport(patches, files("", GOMOD.replace("golang.org/x/crypto", "example.com/gone"), "{}"), files("", GOMOD, "{}"));
+    const report = patchReport(patches, files("", GOMOD.replace("golang.org/x/crypto", "example.com/gone"), ""), files("", GOMOD, ""));
     assert.deepEqual(report.retired, []);
     assert.equal(report.kept.length, 1);
   });
 
   it("says nothing when there are no local patches", () => {
-    assert.equal(patchReport([], files("", "", "{}"), files("", "", "{}")).markdown, "");
+    assert.equal(patchReport([], files("", "", ""), files("", "", "")).markdown, "");
   });
 });

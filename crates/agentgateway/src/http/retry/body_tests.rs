@@ -65,6 +65,25 @@ fn with_trailers(b: http::Body, t: HeaderMap) -> http::Body {
 	http::Body::new(b.with_trailers(async move { Some(Ok(t)) }))
 }
 
+#[rstest::rstest]
+#[case(vec!["", "hello", "", " world", ""])]
+#[case(vec!["", ""])]
+#[tokio::test]
+async fn test_replay_body_with_empty_data_frames(#[case] data: Vec<&str>) {
+	let expected = data.concat();
+	let mut trailers = HeaderMap::new();
+	trailers.insert("x-test", "value".parse().unwrap());
+	let body = with_trailers(mock_body(data), trailers.clone());
+	let original = ReplayBody::try_new(body, 1024).unwrap();
+	let replay = original.clone();
+
+	for body in [original, replay] {
+		let collected = body.collect().await.unwrap();
+		assert_eq!(collected.trailers(), Some(&trailers));
+		assert_eq!(collected.to_bytes().as_ref(), expected.as_bytes());
+	}
+}
+
 #[tokio::test]
 async fn test_replay_body_with_trailers() {
 	let mut trailers = HeaderMap::new();
@@ -143,6 +162,31 @@ async fn test_replay_body_empty() {
 	let chunks2 = collect_replay_body(clone).await.unwrap();
 	assert!(chunks1.is_empty());
 	assert!(chunks2.is_empty());
+}
+
+#[tokio::test]
+async fn test_replay_body_reports_end_stream_after_inner_eof() {
+	let inner = crate::http::Body::new(StreamBody::new(futures_util::stream::unfold(
+		false,
+		|emitted| async move {
+			if emitted {
+				None
+			} else {
+				Some((
+					Ok::<_, crate::http::Error>(Frame::data(Bytes::from_static(b"body"))),
+					true,
+				))
+			}
+		},
+	)));
+	let mut body = ReplayBody::try_new(inner, 1024).unwrap();
+
+	assert!(body.frame().await.is_some(), "data frame should be present");
+	assert!(body.frame().await.is_none(), "stream should report EOF");
+	assert!(
+		body.is_end_stream(),
+		"completed body should report end-of-stream"
+	);
 }
 
 #[tokio::test]

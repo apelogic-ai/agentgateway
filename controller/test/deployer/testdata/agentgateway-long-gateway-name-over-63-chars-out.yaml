@@ -154,9 +154,12 @@ spec:
           capabilities:
             drop:
             - ALL
+          privileged: false
           readOnlyRootFilesystem: true
           runAsNonRoot: true
           runAsUser: 10101
+          seccompProfile:
+            type: RuntimeDefault
         startupProbe:
           failureThreshold: 60
           httpGet:
@@ -174,6 +177,8 @@ spec:
           name: xds-token
           readOnly: true
       securityContext:
+        seccompProfile:
+          type: RuntimeDefault
         sysctls:
         - name: net.ipv4.ip_unprivileged_port_start
           value: "0"
@@ -193,15 +198,3 @@ spec:
       - emptyDir: {}
         name: tmp
 status: {}
----
-apiVersion: v1
-data:
-  key: MDAxMTIyMzM0NDU1NjY3Nzg4OTlhYWJiY2NkZGVlZmYwMDExMjIzMzQ0NTU2Njc3ODg5OWFhYmJjY2RkZWVmZg==
-kind: Secret
-metadata:
-  labels:
-    gateway.networking.k8s.io/gateway-class-name: agentgateway
-    gateway.networking.k8s.io/gateway-name: extremely-long-gateway-name-that-exceeds-the-sixty-ff41b39ff097
-  name: extremely-long-gateway-name-that-exceeds-the-sixty-961030199626
-  namespace: default
-type: Opaque

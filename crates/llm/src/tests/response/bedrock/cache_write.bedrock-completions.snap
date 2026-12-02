@@ -21,11 +21,12 @@ info:
   "response": {
     "model": "input-model",
     "usage": {
-      "prompt_tokens": 16,
+      "prompt_tokens": 2403,
       "completion_tokens": 9,
       "total_tokens": 2412,
       "prompt_tokens_details": {
-        "cached_tokens": 0
+        "cached_tokens": 0,
+        "cache_write_tokens": 2387
       },
       "cache_read_input_tokens": 0,
       "cache_creation_input_tokens": 2387
@@ -50,6 +51,9 @@ info:
     "total_tokens": 2412,
     "cache_creation_input_tokens": 2387,
     "cached_input_tokens": 0,
-    "provider_model": "input-model"
+    "provider_model": "input-model",
+    "finish_reasons": [
+      "end_turn"
+    ]
   }
 }

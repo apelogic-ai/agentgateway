@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"log/slog"
 
+	"istio.io/istio/pkg/ptr"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	gwv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"github.com/agentgateway/agentgateway/controller/api/v1alpha1/agentgateway"
 	"github.com/agentgateway/agentgateway/controller/pkg/pluginsdk/reporter"
 	"github.com/agentgateway/agentgateway/controller/pkg/wellknown"
 )
@@ -19,6 +21,7 @@ type ReportMap struct {
 	GRPCRoutes map[types.NamespacedName]*RouteReport
 	TCPRoutes  map[types.NamespacedName]*RouteReport
 	TLSRoutes  map[types.NamespacedName]*RouteReport
+	Models     map[types.NamespacedName]*RouteReport
 }
 
 type GatewayReport struct {
@@ -32,8 +35,9 @@ type ListenerReport struct {
 }
 
 type RouteReport struct {
-	Parents            map[ParentRefKey]*ParentRefReport
-	observedGeneration int64
+	sectionScopedParents bool
+	Parents              map[ParentRefKey]*ParentRefReport
+	observedGeneration   int64
 }
 
 // TODO: rename to e.g. RouteParentRefReport
@@ -42,8 +46,10 @@ type ParentRefReport struct {
 }
 
 type ParentRefKey struct {
-	Group string
-	Kind  string
+	SectionName gwv1.SectionName
+	Port        gwv1.PortNumber
+	Group       string
+	Kind        string
 	types.NamespacedName
 }
 
@@ -54,6 +60,7 @@ func NewReportMap() ReportMap {
 		GRPCRoutes: make(map[types.NamespacedName]*RouteReport),
 		TCPRoutes:  make(map[types.NamespacedName]*RouteReport),
 		TLSRoutes:  make(map[types.NamespacedName]*RouteReport),
+		Models:     make(map[types.NamespacedName]*RouteReport),
 	}
 }
 
@@ -87,6 +94,7 @@ func (r *ReportMap) newGatewayReport(gateway *gwv1.Gateway) *GatewayReport {
 // * TCPRoute
 // * TLSRoute
 // * GRPCRoute
+// * AgentgatewayModel
 func (r *ReportMap) route(obj metav1.Object) *RouteReport {
 	key := key(obj)
 
@@ -99,6 +107,8 @@ func (r *ReportMap) route(obj metav1.Object) *RouteReport {
 		return r.TLSRoutes[key]
 	case *gwv1.GRPCRoute:
 		return r.GRPCRoutes[key]
+	case *agentgateway.AgentgatewayModel:
+		return r.Models[key]
 	default:
 		slog.Warn("unsupported route type", "route_type", fmt.Sprintf("%T", obj))
 		return nil
@@ -121,6 +131,9 @@ func (r *ReportMap) newRouteReport(obj metav1.Object) *RouteReport {
 		r.TLSRoutes[key] = rr
 	case *gwv1.GRPCRoute:
 		r.GRPCRoutes[key] = rr
+	case *agentgateway.AgentgatewayModel:
+		rr.sectionScopedParents = true
+		r.Models[key] = rr
 	default:
 		slog.Warn("unsupported route type", "route_type", fmt.Sprintf("%T", obj))
 		return nil
@@ -215,7 +228,7 @@ func (r *statusReporter) Route(obj metav1.Object) reporter.RouteReporter {
 }
 
 // TODO: flesh out
-func getParentRefKey(parentRef *gwv1.ParentReference) ParentRefKey {
+func (r *RouteReport) getParentRefKey(parentRef *gwv1.ParentReference) ParentRefKey {
 	var group string
 	if parentRef.Group != nil {
 		group = string(*parentRef.Group)
@@ -230,14 +243,18 @@ func getParentRefKey(parentRef *gwv1.ParentReference) ParentRefKey {
 	if parentRef.Namespace != nil {
 		ns = string(*parentRef.Namespace)
 	}
-	return ParentRefKey{
-		Group: group,
-		Kind:  kind,
-		NamespacedName: types.NamespacedName{
-			Namespace: ns,
-			Name:      string(parentRef.Name),
-		},
+	key := ParentRefKey{
+		Group:     group,
+		Kind:      kind,
+		Namespace: ns, Name: string(parentRef.Name),
 	}
+	// Model parents distinguish individual listener and HTTPRoute rule references.
+	// Other route translators still aggregate their reports by parent object.
+	if r.sectionScopedParents {
+		key.SectionName = ptr.OrEmpty(parentRef.SectionName)
+		key.Port = ptr.OrEmpty(parentRef.Port)
+	}
+	return key
 }
 
 func canonicalGroup(kind *gwv1.Kind) string {
@@ -251,7 +268,7 @@ func canonicalGroup(kind *gwv1.Kind) string {
 // that parentRef exists in the report (i.e. the parentRef was encountered during translation)
 // If no report is found, nil is returned, signaling this parentRef is unknown to the report
 func (r *RouteReport) getParentRefOrNil(parentRef *gwv1.ParentReference) *ParentRefReport {
-	key := getParentRefKey(parentRef)
+	key := r.getParentRefKey(parentRef)
 	if r.Parents == nil {
 		r.Parents = make(map[ParentRefKey]*ParentRefReport)
 	}
@@ -259,7 +276,7 @@ func (r *RouteReport) getParentRefOrNil(parentRef *gwv1.ParentReference) *Parent
 }
 
 func (r *RouteReport) parentRef(parentRef *gwv1.ParentReference) *ParentRefReport {
-	key := getParentRefKey(parentRef)
+	key := r.getParentRefKey(parentRef)
 	if r.Parents == nil {
 		r.Parents = make(map[ParentRefKey]*ParentRefReport)
 	}
@@ -287,6 +304,12 @@ func (r *RouteReport) parentRefs() []gwv1.ParentReference {
 			Kind:      new(gwv1.Kind(key.Kind)),
 			Name:      gwv1.ObjectName(key.Name),
 			Namespace: ns,
+		}
+		if key.SectionName != "" {
+			parentRef.SectionName = new(key.SectionName)
+		}
+		if key.Port != 0 {
+			parentRef.Port = new(key.Port)
 		}
 		refs = append(refs, parentRef)
 	}

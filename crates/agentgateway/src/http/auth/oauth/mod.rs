@@ -8,10 +8,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use tracing::{debug, trace, warn};
 
-use super::AuthorizationLocation;
-use crate::http::Request;
+use super::{AuthorizationLocation, BackendAuthError};
 use crate::http::jwt::Claims;
 use crate::http::oauth::{TOKEN_TYPE_ACCESS, TOKEN_TYPE_ID, TOKEN_TYPE_ID_JAG, TOKEN_TYPE_JWT};
+use crate::http::{Request, jwt};
+use crate::mcp::auth::McpResourceChallenge;
 use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::PolicyClient;
 use crate::serdes::schema;
@@ -24,13 +25,13 @@ use crate::types::proto::{ProtoError, agent as proto};
 use crate::{apply, cel, schema_enum};
 
 mod cache;
-mod client_auth;
+pub(crate) mod client_auth;
 mod cross_app_access;
 mod transport;
 
-use cache::{InMemoryTokenCache, TokenCacheResult};
+use cache::InMemoryTokenCache;
 use client_auth::sign_client_assertion;
-pub use client_auth::{OAuthClientAuth, OAuthClientAuthMethod, PrivateKeyJwt, SigningAlg};
+pub use client_auth::{OAuthClientAuth, OAuthClientAuthMethod, PrivateKeyJwt};
 pub use cross_app_access::CrossAppAccessAuth;
 pub(super) use transport::FetchError;
 
@@ -66,8 +67,9 @@ pub struct OAuthTokenExchangeAuth {
 	/// `resource` parameters with the target service URIs.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	resources: Vec<String>,
-	/// `requested_token_type` parameter. When unset, the form field is omitted
-	/// and a declared response type is expected to be access_token.
+	/// `requested_token_type` parameter. When unset it is omitted from the request
+	/// (RFC 8693 makes it optional). Some providers (e.g. Auth0 custom token exchange)
+	/// reject an explicit access_token value paired with a custom `subject_token_type`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	#[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
 	requested_token_type: Option<OAuthTokenType>,
@@ -142,6 +144,8 @@ impl ChainedExchange {
 		if let Some(client_auth) = &self.client_auth {
 			client_auth.validate_load()?;
 		}
+		warn_on_invalid_resources("chained oauth token exchange", &self.resources);
+		warn_on_invalid_scopes("chained oauth token exchange scopes", &self.scopes);
 		validate_additional_params(&self.additional_params)?;
 		Ok(())
 	}
@@ -188,7 +192,14 @@ impl OAuthTokenExchangeAuth {
 		if let Some(client_auth) = &self.client_auth {
 			client_auth.validate_load()?;
 		}
+		if let Some(OAuthTokenType::Custom(token_type)) = &self.requested_token_type {
+			return Err(format!(
+				"unsupported requested_token_type {token_type:?}; custom token types are only supported for subject_token and actor_token"
+			));
+		}
 
+		warn_on_invalid_resources("oauth token exchange", &self.resources);
+		warn_on_invalid_scopes("oauth token exchange scopes", &self.scopes);
 		validate_additional_params(&self.additional_params)?;
 
 		if let Some(chained_exchange) = &self.chained_exchange {
@@ -209,11 +220,6 @@ impl OAuthTokenExchangeAuth {
 			if self.audiences.is_empty() {
 				return Err("requested_token_type id-jag requires at least one audience".into());
 			}
-			if self.subject_token.token_type == OAuthTokenType::AccessToken {
-				warn!(
-					"oauth token exchange requested_token_type id-jag is configured with an access_token subject; the ID-JAG draft expects an ID token subject"
-				);
-			}
 		}
 
 		if matches!(
@@ -221,6 +227,14 @@ impl OAuthTokenExchangeAuth {
 			AuthorizationLocation::Expression { .. }
 		) {
 			return Err("expression auth location is only supported for credential extraction".into());
+		}
+		if matches!(
+			self.authorization_location,
+			AuthorizationLocation::QueryParameter { .. }
+		) {
+			warn!(
+				"oauth token exchange is configured to forward the exchanged bearer token in a URI query parameter; OAuth 2.1 omits this bearer-token usage and future versions may reject it"
+			);
 		}
 		Ok(())
 	}
@@ -232,6 +246,8 @@ impl OAuthTokenExchangeAuth {
 		use proto::o_auth_token_exchange::GrantType;
 
 		let target = resolve_simple_reference(t.token_endpoint.as_ref());
+		let policies =
+			crate::types::agent_xds::backend_policies_from_proto(&t.inline_policies, diagnostics)?;
 		let path = t.token_endpoint_path.unwrap_or_default();
 
 		let grant_type = match GrantType::try_from(t.grant_type) {
@@ -252,9 +268,10 @@ impl OAuthTokenExchangeAuth {
 			.transpose()?;
 
 		let requested_token_type = match t.requested_token_type {
-			Some(token_type) if !token_type.is_empty() => {
-				Some(proto_token_type("requested_token_type", &token_type)?)
-			},
+			Some(token_type) if !token_type.is_empty() => Some(proto_requested_token_type(
+				"requested_token_type",
+				&token_type,
+			)?),
 			_ => None,
 		};
 		if requested_token_type == Some(OAuthTokenType::IdJag) {
@@ -286,9 +303,7 @@ impl OAuthTokenExchangeAuth {
 		let auth = Self {
 			target: SimpleBackendReferenceWithPolicies {
 				target: Arc::new(target),
-				// Inline connection policies are not supported from xDS;
-				// the backend resource carries its own policies there.
-				policies: Vec::new(),
+				policies,
 			},
 			path,
 			grant_type,
@@ -308,11 +323,17 @@ impl OAuthTokenExchangeAuth {
 		Ok(auth)
 	}
 
-	fn expected_issued_token_type(&self) -> Option<OAuthTokenType> {
+	fn requested_token_type_param(&self) -> Option<OAuthTokenType> {
 		match self.grant_type {
-			OAuthGrantType::TokenExchange => Some(self.requested_token_type.unwrap_or_default()),
+			OAuthGrantType::TokenExchange => self.requested_token_type.clone(),
 			OAuthGrantType::JwtBearer => None,
 		}
+	}
+
+	// We expect the authorization server to issue exactly the token type we
+	// requested, so the expected issued type mirrors the requested param.
+	fn expected_issued_token_type(&self) -> Option<OAuthTokenType> {
+		self.requested_token_type_param()
 	}
 
 	/// Evaluate the configured `additional_params` CEL expressions against the
@@ -325,9 +346,25 @@ impl OAuthTokenExchangeAuth {
 		// Extract everything up front so a bad request fails before we touch it.
 		let subject_token =
 			extract_subject_token(&self.subject_token.source, req).ok_or_else(|| {
-				debug!("oauth token exchange subject token missing");
+				debug!(source=?self.subject_token.source, "oauth token exchange subject token missing");
 				ProxyError::InvalidRequest
 			})?;
+		// The subject token need not pass through a JWT policy. Decode JWT-shaped tokens directly so
+		// an expired credential still produces the 401 clients use to refresh. This is only a local
+		// expiry check, not a trust decision; the authorization server still validates the token.
+		#[derive(serde::Deserialize)]
+		struct ExpClaim {
+			exp: Option<f64>,
+		}
+		let expired = decode_unverified_jwt_claims::<ExpClaim>(&subject_token)
+			.and_then(|claims| claims.exp)
+			.is_some_and(|exp| exp <= jsonwebtoken::get_current_timestamp() as f64);
+		if expired {
+			let err = ProxyError::JwtAuthenticationFailure(jwt::TokenError::Invalid(
+				jsonwebtoken::errors::ErrorKind::ExpiredSignature.into(),
+			));
+			return Err(McpResourceChallenge::wrap(req, err));
+		}
 		let actor = self
 			.actor_token
 			.as_ref()
@@ -350,7 +387,7 @@ impl OAuthTokenExchangeAuth {
 
 		Ok(ExchangeRequest {
 			subject_token: subject_token.into(),
-			subject_token_type: self.subject_token.token_type,
+			subject_token_type: self.subject_token.token_type.clone(),
 			actor,
 			extra_params,
 			chained_extra_params,
@@ -362,14 +399,20 @@ impl OAuthTokenExchangeAuth {
 		req: &mut Request,
 		access_token: &str,
 	) -> Result<bool, ProxyError> {
+		::http::HeaderValue::try_from(access_token).map_err(BackendAuthError::credential_provider)?;
+
 		// Replace the original credentials with the backend's.
-		self.subject_token.source.remove(req)?;
+		self
+			.subject_token
+			.source
+			.remove(req)
+			.map_err(BackendAuthError::local)?;
 
 		if let Some(actor) = &self.actor_token {
-			actor.source.remove(req)?;
+			actor.source.remove(req).map_err(BackendAuthError::local)?;
 		}
 
-		self.authorization_location.insert(req, access_token)?;
+		super::insert_local_auth(&self.authorization_location, req, access_token)?;
 
 		Ok(true)
 	}
@@ -385,19 +428,14 @@ pub enum OAuthGrantType {
 	JwtBearer,
 }
 
-#[derive(
-	Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 enum OAuthTokenType {
-	#[serde(rename = "urn:ietf:params:oauth:token-type:access_token")]
 	#[default]
 	AccessToken,
-	#[serde(rename = "urn:ietf:params:oauth:token-type:jwt")]
 	Jwt,
-	#[serde(rename = "urn:ietf:params:oauth:token-type:id_token")]
 	IdToken,
-	#[serde(rename = "urn:ietf:params:oauth:token-type:id-jag")]
 	IdJag,
+	Custom(String),
 }
 
 impl OAuthTokenType {
@@ -407,17 +445,52 @@ impl OAuthTokenType {
 			TOKEN_TYPE_JWT => Some(Self::Jwt),
 			TOKEN_TYPE_ID => Some(Self::IdToken),
 			TOKEN_TYPE_ID_JAG => Some(Self::IdJag),
+			_ if is_oauth_absolute_uri(token_type) => Some(Self::Custom(token_type.into())),
 			_ => None,
 		}
 	}
 
-	fn as_str(self) -> &'static str {
+	fn supported_requested_from_urn(token_type: &str) -> Option<Self> {
+		match token_type {
+			TOKEN_TYPE_ACCESS => Some(Self::AccessToken),
+			TOKEN_TYPE_JWT => Some(Self::Jwt),
+			TOKEN_TYPE_ID => Some(Self::IdToken),
+			TOKEN_TYPE_ID_JAG => Some(Self::IdJag),
+			_ => None,
+		}
+	}
+
+	fn as_str(&self) -> &str {
 		match self {
 			Self::AccessToken => TOKEN_TYPE_ACCESS,
 			Self::Jwt => TOKEN_TYPE_JWT,
 			Self::IdToken => TOKEN_TYPE_ID,
 			Self::IdJag => TOKEN_TYPE_ID_JAG,
+			Self::Custom(token_type) => token_type,
 		}
+	}
+}
+
+impl serde::Serialize for OAuthTokenType {
+	fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+	where
+		S: serde::Serializer,
+	{
+		serializer.serialize_str(self.as_str())
+	}
+}
+
+impl<'de> serde::Deserialize<'de> for OAuthTokenType {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		let token_type = <String as serde::Deserialize>::deserialize(deserializer)?;
+		Self::from_urn(&token_type).ok_or_else(|| {
+			serde::de::Error::custom(format!(
+				"OAuth token type must be an absolute URI without a fragment, got {token_type:?}"
+			))
+		})
 	}
 }
 
@@ -590,6 +663,43 @@ fn validate_additional_params(
 	Ok(())
 }
 
+fn warn_on_invalid_resources(context: &str, resources: &[String]) {
+	for resource in resources {
+		if !is_oauth_absolute_uri(resource) {
+			warn!(
+				resource,
+				"{context} resource is not an absolute URI without a fragment; future OAuth 2.1 compliance enforcement may reject it"
+			);
+		}
+	}
+}
+
+// RFC 8707 resource identifiers and RFC 8693 token type identifiers must both be
+// absolute URIs without a fragment.
+fn is_oauth_absolute_uri(value: &str) -> bool {
+	url::Url::parse(value)
+		.map(|url| url.fragment().is_none())
+		.unwrap_or(false)
+}
+
+fn warn_on_invalid_scopes(context: &str, scopes: &[String]) {
+	for scope in scopes {
+		if !is_valid_scope_token(scope) {
+			warn!(
+				scope,
+				"{context} contains an invalid OAuth scope-token; scopes must be non-empty and free of spaces, quotes, backslashes, control characters, and non-ASCII characters; future OAuth 2.1 compliance enforcement may reject it"
+			);
+		}
+	}
+}
+
+fn is_valid_scope_token(scope: &str) -> bool {
+	!scope.is_empty()
+		&& scope
+			.bytes()
+			.all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b))
+}
+
 fn evaluate_additional_params(
 	params: &BTreeMap<String, Arc<cel::Expression>>,
 	req: &Request,
@@ -639,7 +749,7 @@ pub(super) async fn apply_token_exchange(
 	auth: &OAuthTokenExchangeAuth,
 	req: &mut Request,
 ) -> Result<bool, ProxyError> {
-	let client = PolicyClient::new(inputs.clone());
+	let client = PolicyClient::new(inputs.clone()).with_parent(req);
 
 	let access_token = fetch_token(&client, auth, auth.build_exchange_request(req)?)
 		.await
@@ -656,9 +766,9 @@ pub(super) async fn apply_identity_assertion(
 	req: &mut Request,
 ) -> Result<bool, ProxyError> {
 	let oauth = auth.oauth_token_exchange();
-	let client = PolicyClient::new(inputs.clone());
+	let client = PolicyClient::new(inputs.clone()).with_parent(req);
 
-	trace!(audience = %auth.audience, "performing ID-JAG identity assertion exchange");
+	trace!(audience = %auth.audience(), "performing ID-JAG identity assertion exchange");
 	let access_token = fetch_token(&client, oauth, oauth.build_exchange_request(req)?)
 		.await
 		.map_err(FetchError::into_proxy_error)?;
@@ -668,25 +778,14 @@ pub(super) async fn apply_identity_assertion(
 	Ok(explicit)
 }
 
-/// Read a subject token for exchange. A JWT auth policy may have already stripped
-/// the configured credential after validation, so fall back to populated Claims.
 pub(super) fn extract_subject_token(
 	source: &AuthorizationLocation,
 	req: &Request,
 ) -> Option<String> {
 	source
 		.extract(req)
-		.map(|token| token.into_owned())
-		.filter(|token| !token.trim().is_empty())
-		.or_else(|| extract_validated_claims_token(req))
-		.filter(|token| !token.trim().is_empty())
-}
-
-fn extract_validated_claims_token(req: &Request) -> Option<String> {
-	req
-		.extensions()
-		.get::<Claims>()
-		.map(|claims| claims.jwt.expose_secret().to_string())
+		.filter(|t| !t.trim().is_empty())
+		.map(Cow::into_owned)
 }
 
 fn actor_token_from_request(
@@ -706,7 +805,7 @@ fn actor_token_from_request(
 		debug!("oauth token exchange actor is not authorized by the subject's may_act claim");
 		return Err(ProxyError::AuthorizationFailed);
 	}
-	Ok((SecretString::from(token), spec.token_type))
+	Ok((SecretString::from(token), spec.token_type.clone()))
 }
 
 fn may_act_authorizes(req: &Request, subject_token: &str, actor_token: &str) -> bool {
@@ -775,30 +874,28 @@ fn proto_token_type(field: &str, token_type: &str) -> Result<OAuthTokenType, Pro
 		.ok_or_else(|| ProtoError::Generic(format!("unsupported {field} {token_type:?}")))
 }
 
+fn proto_requested_token_type(field: &str, token_type: &str) -> Result<OAuthTokenType, ProtoError> {
+	OAuthTokenType::supported_requested_from_urn(token_type)
+		.ok_or_else(|| ProtoError::Generic(format!("unsupported {field} {token_type:?}")))
+}
+
 async fn fetch_token(
 	client: &PolicyClient,
 	auth: &OAuthTokenExchangeAuth,
 	req: ExchangeRequest,
 ) -> Result<SecretString, FetchError> {
-	let result = match auth.cache.as_ref() {
+	// TODO: export metrics
+	match auth.cache.as_ref() {
 		Some(cache) => {
 			cache
-				.get_or_insert_with(&req, || fetch_token_uncached(client, auth, &req))
-				.await?
+				.get_or_insert_with(&req, || {
+					trace!("token exchange cache miss");
+					fetch_token_uncached(client, auth, &req)
+				})
+				.await
 		},
-		None => {
-			let transport::TokenEndpointResponse { access_token, .. } =
-				fetch_token_uncached(client, auth, &req).await?;
-			TokenCacheResult::Miss(access_token)
-		},
-	};
-
-	// TODO: export metrics
-	match &result {
-		TokenCacheResult::Hit(_) => trace!("token exchange cache hit"),
-		TokenCacheResult::Miss(_) => trace!("token exchange succeeded"),
+		None => Ok(fetch_token_uncached(client, auth, &req).await?.access_token),
 	}
-	Ok(result.into_token())
 }
 
 async fn fetch_token_uncached(

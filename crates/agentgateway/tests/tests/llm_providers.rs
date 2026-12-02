@@ -17,21 +17,29 @@ use crate::common::gateway::AgentGateway;
 //   - Optional: VERTEX_ANTHROPIC_MODEL to run Anthropic-on-Vertex specific tests
 // - Bedrock: (requires AWS implicit auth)
 // - Azure OpenAI: AZURE_HOST (requires implicit auth)
+// - Azure AI Foundry: FOUNDRY_RESOURCE_NAME (requires implicit auth)
+//   - FOUNDRY_ANTHROPIC_MODEL: Anthropic model deployed in Foundry, for the Messages tests
+//   - FOUNDRY_OPENAI_MODEL: OpenAI-compatible model deployed in Foundry, for the Completions tests
 //
 // Examples:
 //
 // 1. Run all E2E tests for all providers:
-//    AGENTGATEWAY_E2E=true ANTHROPIC_API_KEY=... OPENAI_API_KEY=... cargo test --test integration tests::llm::
+//    AGENTGATEWAY_E2E=true ANTHROPIC_API_KEY=... OPENAI_API_KEY=... cargo test --test integration tests::llm_providers::
 //
 // 2. Run all tests for a specific provider (e.g., OpenAI):
-//    AGENTGATEWAY_E2E=true OPENAI_API_KEY=... cargo test --test integration tests::llm::openai::
+//    AGENTGATEWAY_E2E=true OPENAI_API_KEY=... cargo test --test integration tests::llm_providers::openai::
 //
 // 3. Run a specific targeted test case (e.g., Bedrock messages):
-//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm::bedrock::messages
+//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm_providers::bedrock::messages
+//
+// 4. Run the Azure AI Foundry tests:
+//    AGENTGATEWAY_E2E=true FOUNDRY_RESOURCE_NAME=my-resource \
+//    FOUNDRY_ANTHROPIC_MODEL=claude-3-5-haiku-20241022 FOUNDRY_OPENAI_MODEL=gpt-4o-mini \
+//    cargo test --test integration tests::llm_providers::foundry::
 //
 // DNS configuration can be overridden via environment variables, for example:
 //    IPV6_ENABLED=false DNS_LOOKUP_FAMILY=V4Only DNS_EDNS0=true \
-//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm::gemini::
+//    AGENTGATEWAY_E2E=true cargo test --test integration tests::llm_providers::gemini::
 // This will disable IPv6 and enable EDNS0 for the Gemini tests.
 //
 // Note: Some providers (Bedrock, Vertex) use implicit environment auth (AWS/GCP) instead of explicit keys.
@@ -195,6 +203,15 @@ macro_rules! provider_env_model_test {
 const VERTEX_RERANK_MODEL: &str = "semantic-ranker-default@latest";
 
 fn llm_config(provider: &str, env: &str, model: &str) -> String {
+	llm_config_pref(provider, env, model, None)
+}
+
+fn llm_config_pref(
+	provider: &str,
+	env: &str,
+	model: &str,
+	bedrock_preference: Option<&str>,
+) -> String {
 	let policies = if provider == "azure" || provider == "foundry" {
 		r#"
       policies:
@@ -215,14 +232,18 @@ fn llm_config(provider: &str, env: &str, model: &str) -> String {
 		"".to_string()
 	};
 	let extra = if provider == "bedrock" {
-		r#"
-              region: us-west-2
+		let pref = bedrock_preference
+			.map(|p| format!("\n              endpointPreference: {p}"))
+			.unwrap_or_default();
+		format!(
+			r#"
+              region: us-west-2{pref}
               "#
-		.to_string()
+		)
 	} else if provider == "vertex" {
-		// Discovery Engine ranking (rerank) is only served from `global`/`us`/`eu`, not the Vertex AI
-		// regions used for chat/embeddings, so the rerank model pins the location to `global`.
-		let region = if model == VERTEX_RERANK_MODEL {
+		// Discovery Engine ranking (rerank) is only served from `global`/`us`/`eu`, and Gemini 3 is
+		// only served from `global`, not the regions used for the other chat/embedding models.
+		let region = if model == VERTEX_RERANK_MODEL || model.contains("gemini-3") {
 			"global"
 		} else {
 			"us-east5"
@@ -482,6 +503,43 @@ mod bedrock {
 	);
 }
 
+// Live smoke test for the Bedrock Mantle endpoint (bedrock-mantle.{region}.api.aws).
+//
+// Required env vars:
+//   AGENTGATEWAY_E2E=true
+//   AWS credentials resolvable by the default provider chain (e.g. AWS_PROFILE, or the standard
+//   AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN), for a region where Mantle is
+//   available and the model is enabled (the config below pins us-west-2).
+//
+// Example:
+//   AGENTGATEWAY_E2E=true AWS_PROFILE=my-bedrock-profile \
+//   cargo test --test integration -- --ignored mantle_smoke
+async fn setup_bedrock_mantle(model: &str) -> Option<AgentGateway> {
+	if !require_env("AGENTGATEWAY_E2E") {
+		return None;
+	}
+	let gw = AgentGateway::new(llm_config_pref("bedrock", "", model, Some("mantleOnly")))
+		.await
+		.unwrap();
+	Some(gw)
+}
+
+mod bedrock_mantle {
+	use super::*;
+
+	#[tokio::test]
+	#[ignore]
+	async fn mantle_smoke() {
+		let Some(gw) = setup_bedrock_mantle("openai.gpt-oss-120b").await else {
+			return;
+		};
+		// Cap output so it stays within the shared assert_log token bound.
+		send_completions_request(&gw, false, Some(50), None, "give me a 1 word answer").await;
+		send_completions_request(&gw, true, Some(50), None, "give me a 1 word answer").await;
+		send_responses(&gw, false).await;
+	}
+}
+
 mod anthropic {
 	use super::*;
 	send_completions_tests!(
@@ -548,28 +606,28 @@ mod anthropic {
 
 mod gemini {
 	use super::*;
-	send_completions_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
-	send_completions_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
-	send_messages_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
+	send_completions_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
+	send_completions_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
+	send_messages_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
 	send_messages_image_tests!(
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_messages_with_image_url
 	);
-	send_messages_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-2.5-flash");
+	send_messages_tool_tests!("gemini", "GEMINI_API_KEY", "gemini-3.8-flash");
 	provider_model_test!(
 		messages_count_tokens_completions_backend,
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_messages_count_tokens
 	);
 	provider_model_test!(
 		responses,
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_responses,
 		false
 	);
@@ -577,8 +635,24 @@ mod gemini {
 		responses_streaming,
 		"gemini",
 		"GEMINI_API_KEY",
-		"gemini-2.5-flash",
+		"gemini-3.8-flash",
 		send_streaming_responses_and_drain,
+	);
+	provider_model_test!(
+		responses_image,
+		"gemini",
+		"GEMINI_API_KEY",
+		"gemini-3.8-flash",
+		send_responses_with_image,
+		false
+	);
+	provider_model_test!(
+		responses_image_streaming,
+		"gemini",
+		"GEMINI_API_KEY",
+		"gemini-3.8-flash",
+		send_responses_with_image,
+		true
 	);
 
 	// NOTE: AsyncLog::non_atomic_mutate is racey be design.
@@ -598,30 +672,43 @@ mod gemini {
 			.await;
 
 		let test_id = test_id_from_response(&resp);
-		assert_eq!(resp.status(), StatusCode::OK);
-		// drain response
-		resp
+		let status = resp.status();
+		let bytes = resp
 			.into_body()
 			.collect()
 			.await
 			.expect("collect streaming responses body")
 			.to_bytes();
+		assert_eq!(
+			status,
+			StatusCode::OK,
+			"body: {:?}",
+			String::from_utf8_lossy(&bytes)
+		);
 		assert_request_log("/v1/responses", true, &test_id).await;
 	}
 }
 
 mod vertex {
 	use super::*;
-	send_completions_tests!("vertex", "", "google/gemini-2.5-flash-lite");
-	send_completions_tool_tests!("vertex", "", "google/gemini-2.5-flash-lite");
-	send_messages_tests!("vertex", "", "google/gemini-2.5-flash-lite");
+	send_completions_tests!("vertex", "", "google/gemini-3.8-flash");
+	send_completions_tool_tests!("vertex", "", "google/gemini-3.8-flash");
+	send_messages_tests!("vertex", "", "google/gemini-3.8-flash");
 	send_messages_image_tests!(
 		"vertex",
 		"",
-		"google/gemini-2.5-flash-lite",
+		"google/gemini-3.8-flash",
 		send_messages_with_image_url
 	);
-	send_messages_tool_tests!("vertex", "", "google/gemini-2.5-flash-lite");
+	send_messages_tool_tests!("vertex", "", "google/gemini-3.8-flash");
+	provider_model_test!(
+		responses_image,
+		"vertex",
+		"",
+		"google/gemini-3.8-flash",
+		send_responses_with_image,
+		false
+	);
 
 	// TODO(https://github.com/agentgateway/agentgateway/pull/909) support this
 	provider_env_model_test!(
@@ -677,7 +764,7 @@ mod vertex {
 		messages_count_tokens_completions_backend,
 		"vertex",
 		"",
-		"google/gemini-2.5-flash-lite",
+		"google/gemini-3.8-flash",
 		send_messages_count_tokens
 	);
 }
@@ -700,20 +787,6 @@ mod azure {
 	);
 }
 
-// Azure AI Foundry tests.
-//
-// Required env vars:
-//   AGENTGATEWAY_E2E=true
-//   FOUNDRY_RESOURCE_NAME   — Foundry resource/workspace name (e.g. my-foundry-resource)
-//   FOUNDRY_ANTHROPIC_MODEL — Anthropic model deployed in Foundry (e.g. claude-3-5-haiku-20241022)
-//   FOUNDRY_OPENAI_MODEL    — OpenAI-compatible model deployed in Foundry (e.g. gpt-4o-mini)
-//
-// Example:
-//   AGENTGATEWAY_E2E=true \
-//   FOUNDRY_RESOURCE_NAME=my-resource \
-//   FOUNDRY_ANTHROPIC_MODEL=claude-3-5-haiku-20241022 \
-//   FOUNDRY_OPENAI_MODEL=gpt-4o-mini \
-//   cargo test --test integration tests::llm::foundry::
 mod foundry {
 	use super::*;
 
@@ -795,7 +868,8 @@ pub async fn setup(provider: &str, env: &str, model: &str) -> Option<AgentGatewa
 }
 
 async fn assert_log(path: &str, streaming: bool, test_id: &str) {
-	assert_log_with_output_range(path, streaming, test_id, 1, 100).await;
+	// A short answer can still use many reasoning tokens.
+	assert_log_with_output_range(path, streaming, test_id, 1, i64::MAX).await;
 }
 
 async fn assert_request_log(path: &str, streaming: bool, test_id: &str) {
@@ -1027,7 +1101,17 @@ pub async fn send_completions_with_tools(gw: &AgentGateway) {
 		)
 		.await;
 
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
+	let bytes = http_body_util::BodyExt::collect(resp.into_body())
+		.await
+		.unwrap()
+		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 }
 
 pub async fn send_messages_with_tools(gw: &AgentGateway) {
@@ -1060,12 +1144,18 @@ pub async fn send_messages_with_tools(gw: &AgentGateway) {
 		)
 		.await;
 
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
 	let body = resp.into_body();
 	let bytes = http_body_util::BodyExt::collect(body)
 		.await
 		.unwrap()
 		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 	let body_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
 	// Verify Anthropic Response Schema
@@ -1122,12 +1212,18 @@ pub async fn send_messages_with_parallel_tools(gw: &AgentGateway) {
 		)
 		.await;
 
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
 	let body = resp.into_body();
 	let bytes = http_body_util::BodyExt::collect(body)
 		.await
 		.unwrap()
 		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 	let body_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
 	// Verify Anthropic Response Schema for Parallel Tools
@@ -1183,11 +1279,17 @@ pub async fn send_messages_multi_turn_tool_use(gw: &AgentGateway) {
 		)
 		.await;
 
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
 	let bytes = http_body_util::BodyExt::collect(resp.into_body())
 		.await
 		.unwrap()
 		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 	let body_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
 	let content = body_json
@@ -1214,7 +1316,7 @@ pub async fn send_messages_multi_turn_tool_use(gw: &AgentGateway) {
 				},
 				{
 					"role": "assistant",
-					"content": [tool_use]
+					"content": content
 				},
 				{
 					"role": "user",
@@ -1243,11 +1345,17 @@ pub async fn send_messages_multi_turn_tool_use(gw: &AgentGateway) {
 		)
 		.await;
 
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
 	let bytes = http_body_util::BodyExt::collect(resp.into_body())
 		.await
 		.unwrap()
 		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 	let body_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
 
 	let content = body_json
@@ -1280,7 +1388,17 @@ async fn send_responses(gw: &AgentGateway, stream: bool) {
 		.await;
 
 	let test_id = test_id_from_response(&resp);
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
+	let bytes = http_body_util::BodyExt::collect(resp.into_body())
+		.await
+		.unwrap()
+		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 	assert_log("/v1/responses", stream, &test_id).await;
 }
 
@@ -1299,7 +1417,17 @@ pub async fn send_messages(gw: &AgentGateway, stream: bool) {
 		.await;
 
 	let test_id = test_id_from_response(&resp);
-	assert_eq!(resp.status(), StatusCode::OK);
+	let status = resp.status();
+	let bytes = http_body_util::BodyExt::collect(resp.into_body())
+		.await
+		.unwrap()
+		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&bytes)
+	);
 	assert_log("/v1/messages", stream, &test_id).await;
 }
 
@@ -1374,6 +1502,85 @@ async fn send_messages_with_image_url(gw: &AgentGateway) {
 	let body: serde_json::Value = serde_json::from_slice(&body.to_bytes()).expect("parse json");
 	assert_eq!(status, StatusCode::OK, "response: {body}");
 	assert_log_with_output_range("/v1/messages", false, &test_id, 1, 300).await;
+}
+
+// A dropped image still returns 200, so check the model saw it.
+async fn send_responses_with_image(gw: &AgentGateway, stream: bool) {
+	use http_body_util::BodyExt;
+
+	const RED_16X16_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=";
+
+	let resp = gw
+		.send_request_json(
+			"http://localhost/v1/responses",
+			json!({
+				"max_output_tokens": 1024,
+				"input": [
+					{
+						"role": "user",
+						"content": [
+							{
+								"type": "input_text",
+								"text": "What colour is the attached image? Answer with one word, or 'none' if no image is attached."
+							},
+							{
+								"type": "input_image",
+								"image_url": format!("data:image/png;base64,{RED_16X16_PNG_B64}"),
+								"detail": "original"
+							}
+						]
+					}
+				],
+				"stream": stream,
+			}),
+		)
+		.await;
+
+	let test_id = test_id_from_response(&resp);
+	let status = resp.status();
+	let bytes = resp
+		.into_body()
+		.collect()
+		.await
+		.expect("collect body")
+		.to_bytes();
+	let body = String::from_utf8_lossy(&bytes);
+	assert_eq!(status, StatusCode::OK, "body: {body}");
+	let answer = if stream {
+		let mut answer = String::new();
+		let mut completed = false;
+		for event in body
+			.lines()
+			.filter_map(|line| line.strip_prefix("data: "))
+			.filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+		{
+			completed = event["type"] == "response.completed";
+			if event["type"] == "response.output_text.delta"
+				&& let Some(delta) = event["delta"].as_str()
+			{
+				answer.push_str(delta);
+			}
+		}
+		assert!(
+			completed,
+			"expected stream to end with response.completed, got: {body}"
+		);
+		answer
+	} else {
+		let body: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+		body["output"]
+			.as_array()
+			.expect("output array")
+			.iter()
+			.flat_map(|item| item["content"].as_array().cloned().unwrap_or_default())
+			.filter_map(|part| part["text"].as_str().map(str::to_owned))
+			.collect::<String>()
+	};
+	assert!(
+		answer.to_lowercase().contains("red"),
+		"expected the model to see a red image, got: {answer:?}"
+	);
+	assert_request_log("/v1/responses", stream, &test_id).await;
 }
 
 async fn send_messages_count_tokens(gw: &AgentGateway) {
@@ -1531,9 +1738,20 @@ async fn send_messages_adaptive_thinking(gw: &AgentGateway) {
 		.await;
 
 	let test_id = test_id_from_response(&resp);
-	assert_eq!(resp.status(), StatusCode::OK);
-	let body = resp.into_body().collect().await.expect("collect body");
-	let body: serde_json::Value = serde_json::from_slice(&body.to_bytes()).expect("parse json");
+	let status = resp.status();
+	let body = resp
+		.into_body()
+		.collect()
+		.await
+		.expect("collect body")
+		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&body)
+	);
+	let body: serde_json::Value = serde_json::from_slice(&body).expect("parse json");
 	let content = body.get("content").unwrap().as_array().unwrap();
 	assert!(!content.is_empty(), "content should not be empty");
 
@@ -1616,9 +1834,20 @@ async fn send_messages_thinking_enabled(gw: &AgentGateway) {
 		.await;
 
 	let test_id = test_id_from_response(&resp);
-	assert_eq!(resp.status(), StatusCode::OK);
-	let body = resp.into_body().collect().await.expect("collect body");
-	let body: serde_json::Value = serde_json::from_slice(&body.to_bytes()).expect("parse json");
+	let status = resp.status();
+	let body = resp
+		.into_body()
+		.collect()
+		.await
+		.expect("collect body")
+		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&body)
+	);
+	let body: serde_json::Value = serde_json::from_slice(&body).expect("parse json");
 	let content = body.get("content").unwrap().as_array().unwrap();
 	assert!(!content.is_empty(), "content should not be empty");
 
@@ -1645,9 +1874,20 @@ async fn send_messages_output_config_effort(gw: &AgentGateway) {
 		.await;
 
 	let test_id = test_id_from_response(&resp);
-	assert_eq!(resp.status(), StatusCode::OK);
-	let body = resp.into_body().collect().await.expect("collect body");
-	let body: serde_json::Value = serde_json::from_slice(&body.to_bytes()).expect("parse json");
+	let status = resp.status();
+	let body = resp
+		.into_body()
+		.collect()
+		.await
+		.expect("collect body")
+		.to_bytes();
+	assert_eq!(
+		status,
+		StatusCode::OK,
+		"body: {:?}",
+		String::from_utf8_lossy(&body)
+	);
+	let body: serde_json::Value = serde_json::from_slice(&body).expect("parse json");
 	let content = body.get("content").unwrap().as_array().unwrap();
 	assert!(!content.is_empty(), "content should not be empty");
 

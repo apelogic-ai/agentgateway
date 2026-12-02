@@ -1,18 +1,21 @@
 # syntax=docker/dockerfile:1.11
 ARG BUILDER=base
 
-FROM docker.io/library/node:23.11.0-bookworm@sha256:ee8a0bc5bbaece0c538c76e7c20fde6d4db319bbd5d4e423940999f16da89aa1 AS node
+FROM docker.io/library/node:24.22.1-bookworm@sha256:d862bb5d082c5ae0210ac07e8c0344cb8cf7bef6d78e9b8c50c179da923108ea AS node
 
 WORKDIR /app
 
 COPY ui .
 COPY schema /schema
 
-RUN --mount=type=cache,target=/app/npm/cache npm install
+RUN corepack enable
 
-RUN --mount=type=cache,target=/app/npm/cache npm run build
+RUN --mount=type=cache,id=agentgateway-ui-pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile --store-dir=/pnpm/store
 
-FROM docker.io/library/rust:1.96.1-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376 AS musl-builder
+RUN pnpm build
+
+FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS musl-builder
 
 ARG TARGETARCH
 
@@ -34,7 +37,7 @@ else
 fi
 EOF
 
-FROM docker.io/library/rust:1.96.1-trixie@sha256:1f0dbad1df66647807e6952d1db85d0b2bda7606cb2139d82517e4f009967376 AS base-builder
+FROM docker.io/library/rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS base-builder
 
 ARG TARGETARCH
 
@@ -53,7 +56,7 @@ ARG TARGETARCH
 ARG PROFILE=release
 ARG VERSION
 ARG GIT_REVISION
-ARG CARGO_FEATURES=agentgateway/ui
+ARG CARGO_FEATURES=agentgateway-app/ui
 ARG CARGO_NO_DEFAULT_FEATURES=false
 
 WORKDIR /app
@@ -62,7 +65,8 @@ COPY Makefile Cargo.toml Cargo.lock ./
 COPY .cargo ./.cargo
 COPY crates ./crates
 COPY tools ./tools
-COPY --from=node /app/out ./ui/out
+COPY catalog ./catalog
+COPY --from=node /app/dist ./ui/dist
 
 RUN \
     --mount=type=cache,id=cargo,target=/usr/local/cargo/registry \
@@ -88,7 +92,7 @@ mkdir /out
 mv /app/target/$(cat /build/target)/${PROFILE}/agentgateway /out
 /out/agentgateway --version || exit 1
 # Fail if version is not set
-if /out/agentgateway --version | grep -q '"unknown"'; then
+if /out/agentgateway --version | grep -q '"version": "unknown"'; then
   exit 1
 fi
 EOF

@@ -6,13 +6,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use agent_http::BufList;
 use bytes::{Buf, Bytes};
 use http::HeaderMap;
 use http_body::{Body, Frame, SizeHint};
 use parking_lot::Mutex;
 use thiserror::Error;
-
-use crate::http::buflist::BufList;
 
 #[cfg(test)]
 #[path = "body_tests.rs"]
@@ -90,6 +89,11 @@ impl<B: Body> BodyState<B> {
 	/// [`Capped`][super::Capped] error when polled.
 	fn record_bytes(&mut self, mut data: B::Data) -> Bytes {
 		let length = data.remaining();
+		// Empty DATA frames can end a gRPC request. Forward them without adding
+		// empty buffers to BufList, which requires every entry to contain data.
+		if length == 0 {
+			return Bytes::new();
+		}
 		self.max_bytes = self.max_bytes.saturating_sub(length);
 
 		if self.is_capped() {
@@ -285,7 +289,10 @@ where
 					state.is_completed = true;
 					return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
 				},
-				None => return Poll::Ready(None),
+				None => {
+					state.is_completed = true;
+					return Poll::Ready(None);
+				},
 			}
 		};
 
@@ -317,10 +324,9 @@ where
 
 		// if this body has data or trailers remaining to play back, it
 		// is not EOS
-		let eos = !self.replay_body && !self.replay_trailers
-          // if we have replayed everything, the initial body may
-          // still have data remaining, so ask it
-          && state.rest.is_end_stream();
+		let eos = !self.replay_body
+			&& !self.replay_trailers
+			&& (state.is_completed || state.rest.is_end_stream());
 		tracing::trace!(%eos, "Checked replay body end-of-stream");
 		eos
 	}
@@ -330,7 +336,7 @@ where
 		// If this clone isn't holding the body, return the original size hint.
 		let state = match self.state.as_ref() {
 			Some(state) => state,
-			None => return self.shared.orig_size_hint.clone(),
+			None => return self.shared.orig_size_hint,
 		};
 
 		// Otherwise, if we're holding the state but have dropped the inner
