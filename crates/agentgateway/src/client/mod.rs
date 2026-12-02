@@ -1,5 +1,7 @@
+mod aws;
 mod azure;
-mod connect_tunnel;
+mod callout;
+pub(crate) mod connect_tunnel;
 mod dns;
 mod hbone_tunnel;
 mod tls;
@@ -7,10 +9,11 @@ mod tls;
 use std::str::FromStr;
 use std::task;
 
-use ::http::HeaderValue;
 use ::http::uri::{Authority, Scheme};
+use ::http::{HeaderName, HeaderValue};
 use agent_pool::pool::ExpectedCapacity;
 use agent_pool::rt::TokioIo;
+use ipnet::IpNet;
 use tracing::event;
 
 use crate::http::backendtls::VersionedBackendTLS;
@@ -26,6 +29,8 @@ use crate::*;
 pub struct Client {
 	client: agent_pool::Client<Connector, PoolKey>,
 	connector: Connector,
+	callout_proxy: Option<Arc<callout::Proxy>>,
+	allow_dynamic_loopback: bool,
 }
 
 impl Debug for Client {
@@ -34,16 +39,24 @@ impl Debug for Client {
 	}
 }
 
+/// Overrides the connect timeout of a `Client::simple_call` request.
+#[derive(Debug, Clone, Copy)]
+pub struct ConnectTimeout(pub Duration);
+
 pub struct Call {
 	pub req: http::Request,
 	pub target: Target,
-	pub transport: Transport,
+	pub connection: ConnectionConfig,
+	/// The target came from a dynamic backend, so loopback destinations are rejected unless allowed.
+	pub dynamic_backend: bool,
 }
 
 pub struct TCPCall {
 	pub source: Socket,
 	pub target: Target,
-	pub transport: Transport,
+	pub connection: ConnectionConfig,
+	/// The target came from a dynamic backend, so loopback destinations are rejected unless allowed.
+	pub dynamic_backend: bool,
 }
 
 #[derive(Default, Debug, Clone, Hash, PartialEq, Eq)]
@@ -74,8 +87,10 @@ impl ApplicationTransport {
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct TunnelConfig {
 	pub target: Target,
-	pub transport: Box<Transport>,
+	pub connection: Box<ConnectionConfig>,
 	pub token: Option<HeaderValue>,
+	pub connect_headers: Vec<(HeaderName, HeaderValue)>,
+	pub connect: bool,
 }
 
 /// The role this agentgateway is acting as when originating an HBONE CONNECT.
@@ -212,11 +227,36 @@ impl From<Option<VersionedBackendTLS>> for Transport {
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-pub struct PoolKey(Target, SocketAddr, Transport, ::http::Version);
+pub struct ConnectionConfig {
+	pub transport: Transport,
+	pub tcp: Option<types::backend::TCP>,
+	pub max_connection_duration: Option<Duration>,
+	/// The backend this connection serves. Part of the pool key, so backends do not share connections.
+	pub backend: Option<Strng>,
+}
+
+impl From<Transport> for ConnectionConfig {
+	fn from(transport: Transport) -> Self {
+		Self {
+			transport,
+			tcp: None,
+			max_connection_duration: None,
+			backend: None,
+		}
+	}
+}
+
+// Randomly shortens a duration by up to 10%.
+pub(crate) fn jittered(d: Duration) -> Duration {
+	d - rand::random_range(Duration::ZERO..=d / 10)
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+pub struct PoolKey(Target, SocketAddr, ConnectionConfig, ::http::Version);
 
 impl agent_pool::pool::Key for PoolKey {
 	fn expected_capacity(&self) -> ExpectedCapacity {
-		match self.2.application() {
+		match self.2.transport.application() {
 			ApplicationTransport::Plaintext => {
 				if self.3 == ::http::Version::HTTP_11 {
 					ExpectedCapacity::Http1
@@ -252,6 +292,10 @@ impl agent_pool::pool::Key for PoolKey {
 			std::net::IpAddr::V6(addr) => addr.segments()[7] as usize,
 		}
 	}
+
+	fn connect_timeout(&self) -> Option<Duration> {
+		self.2.tcp.as_ref().and_then(|tcp| tcp.connect_timeout)
+	}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -270,9 +314,25 @@ impl Transport {
 #[derive(Debug, Clone)]
 struct Connector {
 	hbone_pool: Option<agent_hbone::pool::WorkloadHBONEPool<hbone::WorkloadKey>>,
+	h2_config: Arc<agent_hbone::H2Config>,
 	backend_config: Arc<crate::BackendConfig>,
 	metrics: Option<Arc<crate::metrics::Metrics>>,
 	resolver: Arc<dns::CachedResolver>,
+}
+
+#[derive(Clone, Copy)]
+enum TargetResolution {
+	Resolved(SocketAddr),
+	Deferred,
+}
+
+impl TargetResolution {
+	fn socket_addr(self) -> SocketAddr {
+		match self {
+			Self::Resolved(address) => address,
+			Self::Deferred => SocketAddr::from(([0, 0, 0, 0], 0)),
+		}
+	}
 }
 
 async fn dial(
@@ -295,9 +355,15 @@ impl Connector {
 		&mut self,
 		target: Target,
 		ep: SocketAddr,
-		transport: Transport,
+		connection: ConnectionConfig,
 		http: bool,
 	) -> Result<Socket, http::Error> {
+		let ConnectionConfig {
+			transport,
+			tcp,
+			max_connection_duration,
+			backend,
+		} = connection;
 		let connect_start = std::time::Instant::now();
 		let transport_name = transport.name();
 		let tls = match transport.application() {
@@ -306,35 +372,54 @@ impl Connector {
 		};
 		trace!(?transport, "connecting");
 		let stream = match transport {
-			Transport::Plain(_) => dial(&target, ep, &self.backend_config).await?,
-			Transport::Tunnel(_, tcfg) if tls.is_some() || !http => {
-				// Tunnel case one: use CONNECT for non-plaintext HTTP
-				let proxy_dst: SocketAddr = self
+			Transport::Plain(_) => {
+				let mut backend_config = (*self.backend_config).clone();
+				if let Some(tcp) = tcp.as_ref() {
+					if let Some(connect_timeout) = tcp.connect_timeout {
+						backend_config.connect_timeout = connect_timeout;
+					}
+					if let Some(keepalives) = tcp.keepalives.as_ref() {
+						backend_config.keepalives = keepalives.clone();
+					}
+				}
+				dial(&target, ep, &backend_config).await?
+			},
+			Transport::Tunnel(_, tcfg) if tcfg.connect || tls.is_some() || !http => {
+				// Use CONNECT when required by the transport or explicitly configured.
+				let proxy_dst = self
 					// Never skip resolution for the actually proxy itself
 					.resolve_target(false, &tcfg.target)
 					.await
-					.map_err(crate::http::Error::new)?;
+					.map_err(crate::http::Error::new)?
+					.socket_addr();
 				let dest = target.to_string();
 				// This is recursive but bounded: we cannot even tunnel to a tunnel
-				let con = Box::pin(self.connect(tcfg.target, proxy_dst, *tcfg.transport, false)).await?;
+				let con = Box::pin(self.connect(tcfg.target, proxy_dst, *tcfg.connection, false)).await?;
 
-				let con = connect_tunnel::handshake(con, &dest, tcfg.token)
-					.await
-					.map_err(crate::http::Error::new)?;
+				let con = connect_tunnel::handshake(
+					con,
+					&dest,
+					tcfg.token,
+					&tcfg.connect_headers,
+					self.h2_config.clone(),
+				)
+				.await
+				.map_err(crate::http::Error::new)?;
 				debug!(%dest, "connected to tunnel proxy (CONNECT)");
 				con
 			},
 			Transport::Tunnel(_, tcfg) => {
 				// Tunnel case two: use absolute form for plaintext HTTP
-				let proxy_dst: SocketAddr = self
+				let proxy_dst = self
 					// Never skip resolution for the actually proxy itself
 					.resolve_target(false, &tcfg.target)
 					.await
-					.map_err(crate::http::Error::new)?;
+					.map_err(crate::http::Error::new)?
+					.socket_addr();
 				debug!("connected to tunnel proxy (HTTP)");
 				// This is recursive but bounded: we cannot even tunnel to a tunnel
 				let mut socket =
-					Box::pin(self.connect(tcfg.target, proxy_dst, *tcfg.transport, false)).await?;
+					Box::pin(self.connect(tcfg.target, proxy_dst, *tcfg.connection, false)).await?;
 				socket.ext_mut().insert(stream::HttpProxy);
 				socket
 			},
@@ -389,15 +474,14 @@ impl Connector {
 			stream
 		};
 
-		let connect_ms = connect_start.elapsed().as_millis();
+		let connect_dur = connect_start.elapsed();
 		if let Some(m) = &self.metrics {
 			let labels = metrics::ConnectLabels {
 				transport: strng::RichStrng::from(transport_name).into(),
 			};
-			// Note: convert from ms to seconds since Prometheus convention for histogram buckets is seconds.
 			m.upstream_connect_duration
 				.get_or_create(&labels)
-				.observe((connect_ms as f64) / 1000.0);
+				.observe(connect_dur.as_secs_f64());
 		}
 
 		event!(
@@ -408,10 +492,29 @@ impl Connector {
 			endpoint = %ep,
 			transport = %transport_name,
 
-			connect_ms = connect_ms,
+			connect_ms = connect_dur.as_millis(),
 
 			"connected"
 		);
+
+		if let Some(max_age) = max_connection_duration {
+			let max_age = jittered(max_age);
+			socket
+				.ext_mut()
+				.insert(stream::ConnectionDeadline(connect_start + max_age));
+		}
+
+		if let (Some(m), Some(backend)) = (&self.metrics, backend) {
+			let gauge = m
+				.upstream_connections_active
+				.get_or_create(&metrics::BackendLabels {
+					backend: Some(backend).into(),
+				})
+				.clone();
+			socket
+				.ext_mut()
+				.insert(Arc::new(metrics::GaugeGuard::new(gauge)));
+		}
 
 		socket.with_logging(LoggingMode::Upstream);
 		Ok(socket)
@@ -421,27 +524,24 @@ impl Connector {
 		&self,
 		skip_resolution: bool,
 		target: &Target,
-	) -> Result<SocketAddr, ProxyError> {
+	) -> Result<TargetResolution, ProxyError> {
 		let dest = match &target {
-			Target::Address(addr) => *addr,
+			Target::Address(addr) => TargetResolution::Resolved(*addr),
 			Target::Hostname(hostname, port) => {
 				if skip_resolution {
-					// For double HBONE, we don't need to resolve the hostname locally
-					// The gateway will resolve it. Use a placeholder dest (won't be used).
-					return Ok(SocketAddr::from(([0, 0, 0, 0], 0)));
+					return Ok(TargetResolution::Deferred);
 				}
 				let ip = self
 					.resolver
 					.resolve(hostname.clone())
 					.await
-					.map_err(|_| ProxyError::DnsResolution)?;
-				SocketAddr::from((ip, *port))
+					.map_err(|reason| ProxyError::DnsResolution {
+						host: hostname.clone(),
+						reason,
+					})?;
+				TargetResolution::Resolved(SocketAddr::from((ip, *port)))
 			},
-			Target::UnixSocket(_) => {
-				// Placeholder address for Unix sockets - the actual connection
-				// uses the path from the Target, not this address
-				SocketAddr::from(([0, 0, 0, 0], 0))
-			},
+			Target::UnixSocket(_) => TargetResolution::Deferred,
 		};
 		Ok(dest)
 	}
@@ -460,10 +560,10 @@ impl tower::Service<::http::Extensions> for Connector {
 		let mut it = self.clone();
 
 		Box::pin(async move {
-			let PoolKey(target, ep, transport, _) =
+			let PoolKey(target, ep, connection, _) =
 				dst.remove::<PoolKey>().expect("pool key must be set");
 
-			it.connect(target, ep, transport, true)
+			it.connect(target, ep, connection, true)
 				.await
 				.map(TokioIo::new)
 		})
@@ -475,6 +575,29 @@ impl tower::Service<::http::Extensions> for Connector {
 pub struct Config {
 	pub resolver_cfg: ResolverConfig,
 	pub resolver_opts: ResolverOpts,
+	#[serde(with = "serde_dur_option")]
+	pub max_ttl: Option<Duration>,
+}
+
+fn check_dynamic_backend_address(
+	dest: SocketAddr,
+	blocked_cidrs: &[IpNet],
+) -> Result<(), ProxyError> {
+	let ip = dest.ip().to_canonical();
+	if blocked_cidrs.iter().any(|cidr| cidr.contains(&ip)) {
+		return Err(ProxyError::DynamicBackendAddressDenied);
+	}
+	Ok(())
+}
+
+fn check_dynamic_backend_resolution(
+	resolution: TargetResolution,
+	blocked_cidrs: &[IpNet],
+) -> Result<(), ProxyError> {
+	match resolution {
+		TargetResolution::Resolved(address) => check_dynamic_backend_address(address, blocked_cidrs),
+		TargetResolution::Deferred => Ok(()),
+	}
 }
 
 impl Client {
@@ -484,24 +607,55 @@ impl Client {
 		backend_config: BackendConfig,
 		metrics: Option<Arc<crate::metrics::Metrics>>,
 	) -> Client {
-		let resolver = dns::CachedResolver::new(cfg.resolver_cfg.clone(), cfg.resolver_opts.clone());
+		let h2_config = hbone_pool
+			.as_ref()
+			.map(|pool| Arc::new(pool.config().h2.clone()))
+			.unwrap_or_else(|| Arc::new(agent_hbone::H2Config::default()));
+		Self::new_with_h2_config(cfg, hbone_pool, h2_config, backend_config, metrics)
+	}
+
+	pub fn new_with_h2_config(
+		cfg: &Config,
+		hbone_pool: Option<agent_hbone::pool::WorkloadHBONEPool<hbone::WorkloadKey>>,
+		h2_config: Arc<agent_hbone::H2Config>,
+		backend_config: BackendConfig,
+		metrics: Option<Arc<crate::metrics::Metrics>>,
+	) -> Client {
+		let resolver = dns::CachedResolver::new(
+			cfg.resolver_cfg.clone(),
+			cfg.resolver_opts.clone(),
+			cfg.max_ttl,
+		);
 		let mut b = agent_pool::Client::<_, PoolKey>::builder(::hyper_util::rt::TokioExecutor::new());
 		b.pool_timer(hyper_util::rt::tokio::TokioTimer::new());
 		b.pool_idle_timeout(backend_config.pool_idle_timeout);
+		b.connect_timeout(backend_config.connect_timeout);
 		b.timer(hyper_util::rt::tokio::TokioTimer::new());
 		b.http1_preserve_header_case(true);
 		if let Some(pool_max) = backend_config.pool_max_size {
 			b.pool_max_idle_per_host(pool_max);
 		};
+		if !backend_config.h2_keepalive_interval.is_zero() {
+			b.http2_keep_alive_interval(Some(backend_config.h2_keepalive_interval));
+			b.http2_keep_alive_timeout(backend_config.h2_keepalive_timeout);
+			b.http2_keep_alive_while_idle(true);
+		}
 
+		let allow_dynamic_loopback = backend_config.allow_dynamic_loopback;
 		let connector = Connector {
 			resolver: Arc::new(resolver),
 			hbone_pool,
+			h2_config,
 			backend_config: Arc::new(backend_config),
 			metrics,
 		};
 		let client = b.build(connector.clone());
-		Client { client, connector }
+		Client {
+			client,
+			connector,
+			callout_proxy: None,
+			allow_dynamic_loopback,
+		}
 	}
 
 	pub async fn simple_call(&self, req: http::Request) -> Result<http::Response, ProxyError> {
@@ -518,17 +672,31 @@ impl Client {
 			.port()
 			.map(|p| p.as_u16())
 			.unwrap_or_else(|| if scheme == &Scheme::HTTPS { 443 } else { 80 });
-		let transport = if scheme == &Scheme::HTTPS {
-			ApplicationTransport::Tls(http::backendtls::SYSTEM_TRUST.base_config()).into()
+		let app = if scheme == &Scheme::HTTPS {
+			ApplicationTransport::Tls(http::backendtls::SYSTEM_TRUST.base_config())
 		} else {
-			ApplicationTransport::Plaintext.into()
+			ApplicationTransport::Plaintext
 		};
-		let target = Target::from((host, port));
+		let target = Target::from((host.trim_start_matches('[').trim_end_matches(']'), port));
+		let transport = self.callout_transport(Transport::Plain(app), &target);
+		let tcp = req
+			.extensions()
+			.get::<ConnectTimeout>()
+			.map(|t| types::backend::TCP {
+				connect_timeout: Some(t.0),
+				..Default::default()
+			});
 		self
 			.call(Call {
 				req,
 				target,
-				transport,
+				connection: ConnectionConfig {
+					transport,
+					tcp,
+					max_connection_duration: None,
+					backend: None,
+				},
+				dynamic_backend: false,
 			})
 			.await
 	}
@@ -538,15 +706,23 @@ impl Client {
 		let TCPCall {
 			source,
 			target,
-			transport,
+			connection,
+			dynamic_backend,
 		} = call;
 
-		let dest = self
+		let resolution = self
 			.connector
-			.resolve_target(transport.skip_dns_resolution(), &target)
+			.resolve_target(connection.transport.skip_dns_resolution(), &target)
 			.await?;
+		if dynamic_backend && !self.allow_dynamic_loopback {
+			check_dynamic_backend_resolution(
+				resolution,
+				&self.connector.backend_config.dynamic_backend_blocked_cidrs,
+			)?;
+		}
+		let dest = resolution.socket_addr();
 
-		let transport_name = transport.name();
+		let transport_name = connection.transport.name();
 		let target_name = target.to_string();
 
 		event!(
@@ -563,7 +739,7 @@ impl Client {
 		let upstream = self
 			.connector
 			.clone()
-			.connect(target, dest, transport, false)
+			.connect(target, dest, connection, false)
 			.await
 			.map_err(ProxyError::UpstreamTCPCallFailed)?;
 
@@ -591,16 +767,24 @@ impl Client {
 	pub async fn connect_raw(
 		&self,
 		target: Target,
-		transport: Transport,
+		connection: ConnectionConfig,
+		dynamic_backend: bool,
 	) -> Result<Socket, ProxyError> {
-		let dest = self
+		let resolution = self
 			.connector
-			.resolve_target(transport.skip_dns_resolution(), &target)
+			.resolve_target(connection.transport.skip_dns_resolution(), &target)
 			.await?;
+		if dynamic_backend && !self.allow_dynamic_loopback {
+			check_dynamic_backend_resolution(
+				resolution,
+				&self.connector.backend_config.dynamic_backend_blocked_cidrs,
+			)?;
+		}
+		let dest = resolution.socket_addr();
 		self
 			.connector
 			.clone()
-			.connect(target, dest, transport, false)
+			.connect(target, dest, connection, false)
 			.await
 			.map_err(ProxyError::UpstreamTCPCallFailed)
 	}
@@ -611,18 +795,36 @@ impl Client {
 	) -> impl std::future::Future<Output = Result<http::Response, ProxyError>> + '_ {
 		let client = &self.client;
 		let connector = &self.connector;
+		let validate_dynamic_backend_address = call.dynamic_backend && !self.allow_dynamic_loopback;
 		let start = std::time::Instant::now();
 		let Call {
 			mut req,
 			target,
-			transport,
+			connection,
+			..
 		} = call;
 		async move {
-			let dest = connector
-				.resolve_target(transport.skip_dns_resolution(), &target)
-				.await?;
+			let mut upstream_call = crate::telemetry::upstream::PendingCall::from_request(&req, &target);
+			let resolution = connector
+				.resolve_target(connection.transport.skip_dns_resolution(), &target)
+				.await
+				.and_then(|resolution| {
+					if validate_dynamic_backend_address {
+						check_dynamic_backend_resolution(
+							resolution,
+							&connector.backend_config.dynamic_backend_blocked_cidrs,
+						)?;
+					}
+					Ok(resolution)
+				})
+				.inspect_err(|error| {
+					if let Some(call) = upstream_call.as_mut() {
+						call.set_error(error.to_string());
+					}
+				})?;
+			let dest = resolution.socket_addr();
 			http::modify_req_uri(&mut req, |uri| {
-				let scheme = transport.scheme();
+				let scheme = connection.transport.scheme();
 				// Strip the port from the hostname if its the default already
 				// The hyper client does this for HTTP/1.1 but not for HTTP2
 				if let Some(a) = uri.authority.as_mut()
@@ -641,18 +843,35 @@ impl Client {
 				req.headers_mut().remove(::http::header::HOST);
 			}
 			let version = req.version();
-			let transport_name = transport.name();
+			let transport_name = connection.transport.name();
+			if let Some(call) = upstream_call.as_mut() {
+				call.set_headers(req.headers());
+			}
 			// We are going to do a HTTP absolute form tunnel request. For CONNECT this is handled
 			// in the connect layer, but here we need to merge it into the request
-			if let Transport::Tunnel(app, tc) = &transport
+			if let Transport::Tunnel(app, tc) = &connection.transport
 				&& let Some(h) = tc.token.as_ref()
 				&& matches!(app, ApplicationTransport::Plaintext)
+				&& !tc.connect
 			{
 				req
 					.headers_mut()
 					.insert(http::header::PROXY_AUTHORIZATION, h.clone());
 			}
-			let key = PoolKey(target.clone(), dest, transport, version);
+			let active = connection
+				.backend
+				.clone()
+				.zip(connector.metrics.as_ref())
+				.map(|(backend, m)| {
+					let gauge = m
+						.requests_active
+						.get_or_create(&metrics::BackendLabels {
+							backend: Some(backend).into(),
+						})
+						.clone();
+					metrics::GaugeGuard::new(gauge)
+				});
+			let key = PoolKey(target.clone(), dest, connection, version);
 			trace!(?req, ?key, "sending request");
 			req.extensions_mut().insert(key);
 			let method = req.method().clone();
@@ -669,16 +888,35 @@ impl Client {
 			);
 			let buffer_limit = http::buffer_limit(&req);
 			let to = req.extensions().get::<BackendRequestTimeout>().cloned();
-			let call = client.request(req);
-			let resp = if let Some(to) = to {
-				match tokio::time::timeout(to.0, call).await {
+			let deadline = to.map(|to| tokio::time::Instant::now() + to.0);
+
+			// We are leaving agentgateway code so no longer need our specialized body; Boxing is fine here.
+			let call = client.request(req.map(http::Body::into_boxed));
+
+			let map_error = |err: agent_pool::Error| {
+				if err.is_connect_timeout() {
+					ProxyError::UpstreamCallTimeout
+				} else if connect_tunnel::is_stale_assignment(&err) {
+					ProxyError::StaleAssignment
+				} else {
+					ProxyError::UpstreamCallFailed(err)
+				}
+			};
+			let resp = if let Some(deadline) = deadline {
+				match tokio::time::timeout_at(deadline, call).await {
 					Err(_) => Err(ProxyError::UpstreamCallTimeout),
-					Ok(Err(e)) => Err(ProxyError::UpstreamCallFailed(e)),
+					Ok(Err(err)) => Err(map_error(err)),
 					Ok(Ok(resp)) => Ok(resp),
 				}
 			} else {
-				call.await.map_err(ProxyError::UpstreamCallFailed)
+				call.await.map_err(map_error)
 			};
+			if let Some(call) = upstream_call.as_mut() {
+				match &resp {
+					Ok(response) => call.set_response(response),
+					Err(error) => call.set_error(error.to_string()),
+				}
+			}
 			let dur = format!("{}ms", start.elapsed().as_millis());
 			// If version changed due to ALPN negotiation, make sure we get the real version
 			let version = resp.as_ref().map(|resp| resp.version()).unwrap_or(version);
@@ -713,7 +951,17 @@ impl Client {
 				.extensions_mut()
 				.insert(transport::BufferLimit::new(buffer_limit));
 			resp.extensions_mut().insert(ResolvedDestination(dest));
-			Ok(resp)
+			let trailer_observer = upstream_call.as_ref().map(|call| call.trailer_observer());
+			Ok(resp.map(|body| {
+				let mut body = http::Body::new(body).with_drop_guard(active);
+				if let Some(deadline) = deadline {
+					body.set_deadline(deadline);
+				}
+				if let Some(observer) = trailer_observer {
+					body = body.with_observer(observer);
+				}
+				body
+			}))
 		}
 	}
 }
@@ -752,5 +1000,143 @@ mod tests {
 				"tunnel protocol {tp:?} should map to no source role",
 			);
 		}
+	}
+
+	#[tokio::test]
+	async fn max_connection_duration_sets_pool_deadline_on_connect() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+		let client = Client::new(
+			&Config {
+				resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
+				resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+				max_ttl: None,
+			},
+			None,
+			crate::BackendConfig::default(),
+			None,
+		);
+
+		let max_age = Duration::from_secs(60);
+		let before = std::time::Instant::now();
+		let socket = client
+			.connect_raw(
+				Target::Address(addr),
+				ConnectionConfig {
+					transport: Transport::Plain(ApplicationTransport::Plaintext),
+					tcp: None,
+					max_connection_duration: Some(max_age),
+					backend: None,
+				},
+				false,
+			)
+			.await
+			.expect("connect to loopback listener");
+		let deadline = agent_pool::connect::Connection::connected(&socket)
+			.get_valid_until()
+			.expect("deadline should be set");
+		assert!(deadline >= before + max_age - max_age / 10);
+		assert!(deadline <= std::time::Instant::now() + max_age);
+	}
+
+	#[test]
+	fn dynamic_backend_address_filter_rejects_unsafe_destinations() {
+		let blocked_cidrs = crate::BackendConfig::default().dynamic_backend_blocked_cidrs;
+		for address in [
+			"0.0.0.0:0",
+			"0.1.2.3:80",
+			"127.0.0.1:80",
+			"169.254.169.254:80",
+			"[::]:80",
+			"[::1]:80",
+			"[fe80::1]:80",
+			"[fd20:ce::254]:80",
+			"[fd00:ec2::254]:80",
+			"[fd00:ec2::23]:80",
+			"[::ffff:127.0.0.1]:80",
+		] {
+			assert!(
+				check_dynamic_backend_address(address.parse().unwrap(), &blocked_cidrs).is_err(),
+				"{address} should be denied"
+			);
+		}
+		for address in [
+			"10.0.0.1:80",
+			"192.168.1.1:80",
+			"[fd00::1]:80",
+			"1.1.1.1:80",
+		] {
+			assert!(
+				check_dynamic_backend_address(address.parse().unwrap(), &blocked_cidrs).is_ok(),
+				"{address} should be allowed"
+			);
+		}
+	}
+
+	#[test]
+	fn jittered_reduces_within_bounds() {
+		let d = Duration::from_secs(60);
+		for _ in 0..100 {
+			let j = jittered(d);
+			assert!(j >= Duration::from_secs(54) && j <= d);
+		}
+		assert_eq!(jittered(Duration::ZERO), Duration::ZERO);
+	}
+
+	/// Millisecond truncation put every observation on an exact multiple of 1ms, and a loopback
+	/// connect on 0. Asserting the recorded value is finer than a millisecond catches that however
+	/// long the connect actually takes.
+	#[tokio::test]
+	async fn upstream_connect_duration_records_sub_millisecond_connects() {
+		use frozen_collections::FzHashSet;
+		use prometheus_client::registry::Registry;
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+		let mut registry = Registry::default();
+		let metrics = Arc::new(crate::metrics::Metrics::new(
+			&mut registry,
+			FzHashSet::default(),
+			Default::default(),
+		));
+
+		let client = Client::new(
+			&Config {
+				resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
+				resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+				max_ttl: None,
+			},
+			None,
+			crate::BackendConfig::default(),
+			Some(metrics),
+		);
+		client
+			.connect_raw(
+				Target::Address(addr),
+				Transport::Plain(ApplicationTransport::Plaintext).into(),
+				false,
+			)
+			.await
+			.expect("connect to loopback listener");
+
+		let mut encoded = String::new();
+		prometheus_client::encoding::text::encode(&mut encoded, &registry).unwrap();
+		let sum = encoded
+			.lines()
+			.find_map(|l| {
+				l.strip_prefix("upstream_connect_duration_seconds_sum{transport=\"plaintext\"} ")
+			})
+			.unwrap_or_else(|| panic!("no connect duration sum in:\n{encoded}"))
+			.parse::<f64>()
+			.unwrap();
+		let ms = sum * 1000.0;
+		assert!(
+			(ms - ms.round()).abs() > 1e-9,
+			"connect duration {ms}ms is quantized to whole milliseconds"
+		);
 	}
 }

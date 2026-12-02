@@ -10,7 +10,7 @@ use crate::types::agent::ListenerTarget;
 use crate::types::discovery::SelfIdentitySource;
 use crate::types::proto::agent::Resource as ADPResource;
 use crate::types::proto::workload::Address as XdsAddress;
-use crate::{ConfigSource, client, control, store};
+use crate::{ConfigSource, ConfigStoreMode, client, config_store, control, store};
 
 #[derive(serde::Serialize)]
 pub struct StateManager {
@@ -36,6 +36,8 @@ impl StateManager {
 		client: client::Client,
 		config_metrics: Arc<agent_xds::Metrics>,
 		awaiting_ready: tokio::sync::watch::Sender<()>,
+		config_resource_store: Option<config_store::ConfigResourceStore>,
+		model_catalog: Arc<crate::llm::catalog::ModelCatalog>,
 	) -> anyhow::Result<Self> {
 		let xds = &config.xds;
 		let stores = Stores::new_with_dynamic_ca_cert_cache(
@@ -45,12 +47,22 @@ impl StateManager {
 		);
 		let resource_manager = crate::resource_manager::ResourceManager::new(client.clone())?;
 		let xds_client = if let Some(addr) = &xds.address {
+			let headers = xds
+				.headers
+				.iter()
+				.map(|(name, value)| {
+					Ok((
+						name.parse::<::http::header::HeaderName>()?,
+						value.parse::<::http::HeaderValue>()?,
+					))
+				})
+				.collect::<anyhow::Result<Vec<_>>>()?;
 			let connector = control::grpc_connector(
 				client.clone(),
 				addr.clone(),
 				xds.auth.clone(),
 				xds.ca_cert.clone(),
-				vec![],
+				headers,
 			)
 			.await?;
 			Some(
@@ -72,6 +84,8 @@ impl StateManager {
 				config: config.clone(),
 				stores: stores.clone(),
 				cfg: cfg.clone(),
+				config_resource_store: config_resource_store.clone(),
+				model_catalog,
 				client,
 				resource_manager: resource_manager.clone(),
 				gateway: ListenerTarget {
@@ -112,6 +126,8 @@ impl StateManager {
 pub struct LocalClient {
 	config: Arc<crate::Config>,
 	pub cfg: ConfigSource,
+	pub config_resource_store: Option<config_store::ConfigResourceStore>,
+	pub model_catalog: Arc<crate::llm::catalog::ModelCatalog>,
 	pub stores: Stores,
 	pub client: Client,
 	pub resource_manager: crate::resource_manager::ResourceManager,
@@ -144,6 +160,10 @@ impl LocalClient {
 		let lc: LocalClient = self.to_owned();
 		let path = path.to_path_buf();
 		let mut resource_changes = lc.resource_manager.subscribe_changes();
+		let mut config_store_changes = lc
+			.config_resource_store
+			.as_ref()
+			.map(config_store::ConfigResourceStore::subscribe_changes);
 		tokio::task::spawn(async move {
 			loop {
 				tokio::select! {
@@ -170,6 +190,18 @@ impl LocalClient {
 						info!(resource, "resource changed, reloading");
 						next_state = lc.reload_config_after_change(next_state).await;
 					}
+					changed = async {
+						match &mut config_store_changes {
+							Some(changes) => changes.changed().await,
+							None => std::future::pending().await,
+						}
+					} => {
+						if changed.is_err() {
+							break;
+						}
+						info!("config resource changed, reloading");
+						next_state = lc.reload_config_after_change(next_state).await;
+					}
 				}
 			}
 		});
@@ -180,30 +212,64 @@ impl LocalClient {
 	fn watch_resource_changes(&self, mut next_state: PreviousState) {
 		let lc = self.clone();
 		let mut resource_changes = self.resource_manager.subscribe_changes();
+		let mut config_store_changes = self
+			.config_resource_store
+			.as_ref()
+			.map(config_store::ConfigResourceStore::subscribe_changes);
 		tokio::task::spawn(async move {
-			while resource_changes.changed().await.is_ok() {
-				let resource = resource_changes.borrow().resource.clone();
-				info!(resource, "resource changed, reloading");
-				next_state = lc.reload_config_after_change(next_state).await;
+			loop {
+				tokio::select! {
+					changed = resource_changes.changed() => {
+						if changed.is_err() {
+							break;
+						}
+						let resource = resource_changes.borrow().resource.clone();
+						info!(resource, "resource changed, reloading");
+						next_state = lc.reload_config_after_change(next_state).await;
+					}
+					changed = async {
+						match &mut config_store_changes {
+							Some(changes) => changes.changed().await,
+							None => std::future::pending().await,
+						}
+					} => {
+						if changed.is_err() {
+							break;
+						}
+						info!("config resource changed, reloading");
+						next_state = lc.reload_config_after_change(next_state).await;
+					}
+				}
 			}
 		});
 	}
 
 	async fn reload_config(&self, prev: PreviousState) -> anyhow::Result<PreviousState> {
-		let config_content = self.cfg.read_to_string().await?;
+		let config_content = self.config_content().await?;
 		let resources =
 			crate::resource_manager::ResourceFetcher::managed(self.resource_manager.clone());
-		let config = crate::types::local::NormalizedLocalConfig::from(
+		let config = crate::types::local::NormalizedLocalConfig::from_expanded(
 			&self.config,
 			&resources,
 			self.gateway.clone(),
-			config_content.as_str(),
+			config_content,
 		)
 		.await?;
+		let model_catalog = config
+			.model_catalog
+			.unwrap_or_else(|| self.config.model_catalog.sources.clone());
+		self.model_catalog.replace_sources(model_catalog).await?;
+		self
+			.config
+			.logging
+			.standard_attributes
+			.store(config.standard_attributes);
+		self.config.logging.session.store(config.session_attribute);
 		info!("loaded config from {:?}", self.cfg);
 
-		// Sync the state
-		let next_binds = self.stores.binds.sync_local(
+		// Sync binds first, but always run discovery sync even when a new bind cannot open.
+		// Propagating bind errors before discovery sync would skip workload/service state.
+		let bind_result = self.stores.binds.sync_local(
 			config.binds,
 			config.listener_routes,
 			config.listener_tcp_routes,
@@ -217,11 +283,26 @@ impl LocalClient {
 				.stores
 				.discovery
 				.sync_local(config.services, config.workloads, prev.discovery)?;
+		let next_binds = bind_result?;
+		self
+			.config
+			.budget_policy
+			.apply_registration(config.budget_registration)?;
+		self.config.config_reload_status.record_success();
 
 		Ok(PreviousState {
 			binds: next_binds,
 			discovery: next_discovery,
 		})
+	}
+
+	async fn config_content(&self) -> anyhow::Result<String> {
+		if self.config.storage.mode == ConfigStoreMode::Hybrid
+			&& let Some(store) = &self.config_resource_store
+		{
+			return config_store::materialize_hybrid_config(&self.cfg, store).await;
+		}
+		crate::types::local::expand_env(&self.cfg.read_to_string().await?)
 	}
 
 	async fn reload_config_after_change(&self, prev: PreviousState) -> PreviousState {
@@ -234,6 +315,10 @@ impl LocalClient {
 			},
 			Err(e) => {
 				self.metrics.config_synchronized.set(0);
+				self
+					.config
+					.config_reload_status
+					.record_failure(e.to_string());
 				error!("Failed to reload config: {}", e);
 				prev
 			},
@@ -295,8 +380,7 @@ async fn watch_self_workload(
 	// allow a cluster id mismatch as a very common misconfiguration is that the control plane and
 	// dataplane mismatch on this but if we do hit a conflict (should be rare) we use the cluster_id
 	// as a tiebreaker
-	let lookup = || {
-		let store = stores.discovery.read();
+	let lookup = |store: &crate::store::DiscoveryStore| {
 		store
 			.workloads
 			.find_by_name(&name, &namespace)
@@ -306,7 +390,7 @@ async fn watch_self_workload(
 
 	{
 		let store = stores.discovery.read();
-		if let Some(w) = lookup() {
+		if let Some(w) = lookup(&store) {
 			store.self_workload.set((*w).clone());
 			store.rebucket_all();
 			return;
@@ -329,7 +413,7 @@ async fn watch_self_workload(
 	loop {
 		{
 			let store = stores.discovery.read();
-			if let Some(w) = lookup() {
+			if let Some(w) = lookup(&store) {
 				store.self_workload.set((*w).clone());
 				store.rebucket_all();
 				return;
@@ -380,6 +464,7 @@ mod tests {
 			&client::Config {
 				resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
 				resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+				max_ttl: None,
 			},
 			None,
 			crate::BackendConfig::default(),
@@ -390,6 +475,17 @@ mod tests {
 	fn local_config(remove_field: &str) -> String {
 		format!(
 			r#"
+config:
+  standardAttributes:
+    user: '"{remove_field}"'
+  modelCatalog:
+  - inline:
+      providers:
+        custom:
+          models:
+            {remove_field}:
+              rates:
+                input: "1"
 frontendPolicies:
   accessLog:
     remove:
@@ -436,6 +532,24 @@ frontendPolicies:
 		})
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for access log remove {remove_field}"));
+	}
+
+	async fn wait_for_catalog_model(catalog: &crate::llm::catalog::ModelCatalog, model: &str) {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			loop {
+				if catalog
+					.list_models()
+					.providers
+					.iter()
+					.any(|provider| provider.models.iter().any(|candidate| candidate == model))
+				{
+					return;
+				}
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for catalog model {model}"));
 	}
 
 	#[tokio::test]
@@ -509,9 +623,12 @@ frontendPolicies:
 		let metrics = Arc::new(agent_xds::Metrics::new(&mut registry));
 		let client = test_client();
 		let resource_manager = crate::resource_manager::ResourceManager::new(client.clone()).unwrap();
+		let model_catalog = crate::llm::catalog::ModelCatalog::empty();
 		let local_client = LocalClient {
 			config: config.clone(),
 			cfg: ConfigSource::File(path.clone()),
+			config_resource_store: None,
+			model_catalog: model_catalog.clone(),
 			stores: stores.clone(),
 			client,
 			resource_manager,
@@ -519,23 +636,117 @@ frontendPolicies:
 			metrics,
 		};
 
-		local_client.run().await.unwrap();
+		local_client.clone().run().await.unwrap();
 		wait_for_access_log_remove(&config, &stores, "first").await;
+		wait_for_catalog_model(&model_catalog, "first").await;
+		let first_attributes = config.logging.standard_attributes.load_full();
 
 		fs_err::tokio::write(&path, local_config("ready"))
 			.await
 			.unwrap();
 		wait_for_access_log_remove(&config, &stores, "ready").await;
+		wait_for_catalog_model(&model_catalog, "ready").await;
 
 		replace_config(&path, "second").await;
 		wait_for_access_log_remove(&config, &stores, "second").await;
+		wait_for_catalog_model(&model_catalog, "second").await;
 
 		fs_err::tokio::write(&path, local_config("ready-again"))
 			.await
 			.unwrap();
 		wait_for_access_log_remove(&config, &stores, "ready-again").await;
+		wait_for_catalog_model(&model_catalog, "ready-again").await;
 
 		replace_config(&path, "third").await;
 		wait_for_access_log_remove(&config, &stores, "third").await;
+		wait_for_catalog_model(&model_catalog, "third").await;
+		let current_attributes = config.logging.standard_attributes.load_full();
+		let request = crate::http::Request::new(crate::http::Body::empty());
+		let exec = crate::cel::Executor::new_request(&request);
+		for (snapshot, expected) in [(&first_attributes, "first"), (&current_attributes, "third")] {
+			let expression = snapshot
+				.add
+				.iter()
+				.find(|(name, _)| name.as_ref() == "agentgateway.user")
+				.unwrap()
+				.1;
+			assert_eq!(
+				exec.eval(expression).unwrap().as_string().unwrap(),
+				expected
+			);
+		}
+
+		// Reject invalid expressions without publishing a partial attribute update.
+		let invalid = local_config("invalid").replace("'\"invalid\"'", "'('");
+		fs_err::tokio::write(&path, invalid).await.unwrap();
+		assert!(
+			local_client
+				.reload_config(PreviousState::default())
+				.await
+				.is_err()
+		);
+		let retained = config.logging.standard_attributes.load_full();
+		let expression = retained
+			.add
+			.iter()
+			.find(|(name, _)| name.as_ref() == "agentgateway.user")
+			.unwrap()
+			.1;
+		assert_eq!(exec.eval(expression).unwrap().as_string().unwrap(), "third");
+	}
+
+	#[tokio::test]
+	async fn rejected_reload_records_error_and_recovery_clears_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("config.yaml");
+		fs_err::tokio::write(&path, local_config("first"))
+			.await
+			.unwrap();
+
+		let mut config = test_config();
+		config.xds.local_config = Some(ConfigSource::File(path.clone()));
+		let config = Arc::new(config);
+		let stores = test_stores();
+		let mut registry = prometheus_client::registry::Registry::default();
+		let metrics = Arc::new(agent_xds::Metrics::new(&mut registry));
+		let client = test_client();
+		let resource_manager = crate::resource_manager::ResourceManager::new(client.clone()).unwrap();
+		let local_client = LocalClient {
+			config: config.clone(),
+			cfg: ConfigSource::File(path.clone()),
+			config_resource_store: None,
+			model_catalog: crate::llm::catalog::ModelCatalog::empty(),
+			stores,
+			client,
+			resource_manager,
+			gateway: config.gateway(),
+			metrics,
+		};
+
+		// The initial successful load starts with no recorded error.
+		let prev = local_client
+			.reload_config(PreviousState::default())
+			.await
+			.unwrap();
+		assert!(config.config_reload_status.last_error().is_none());
+
+		// A rejected reload records its error alongside the config_synchronized metric.
+		let invalid = local_config("invalid").replace("'\"invalid\"'", "'('");
+		fs_err::tokio::write(&path, invalid).await.unwrap();
+		let _ = local_client.reload_config_after_change(prev.clone()).await;
+		assert!(
+			config
+				.config_reload_status
+				.last_error()
+				.is_some_and(|e| !e.is_empty()),
+			"rejected reload should record its error"
+		);
+
+		// A subsequent successful reload clears the error.
+		fs_err::tokio::write(&path, local_config("second"))
+			.await
+			.unwrap();
+		let _ = local_client.reload_config_after_change(prev).await;
+		assert!(config.config_reload_status.last_error().is_none());
 	}
 }

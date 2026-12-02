@@ -20,7 +20,6 @@ import (
 	"istio.io/istio/pkg/util/sets"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -34,6 +33,7 @@ import (
 	agwplugins "github.com/agentgateway/agentgateway/controller/pkg/agentgateway/plugins"
 	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/policyselection"
 	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/remotehttp"
+	"github.com/agentgateway/agentgateway/controller/pkg/agentgateway/translator"
 	"github.com/agentgateway/agentgateway/controller/pkg/apiclient"
 	"github.com/agentgateway/agentgateway/controller/pkg/common"
 	"github.com/agentgateway/agentgateway/controller/pkg/controller"
@@ -43,7 +43,7 @@ import (
 	"github.com/agentgateway/agentgateway/controller/pkg/pluginsdk"
 	pluginsdkcol "github.com/agentgateway/agentgateway/controller/pkg/pluginsdk/collections"
 	"github.com/agentgateway/agentgateway/controller/pkg/pluginsdk/krtutil"
-	"github.com/agentgateway/agentgateway/controller/pkg/schemes"
+	_ "github.com/agentgateway/agentgateway/controller/pkg/schemes"
 	"github.com/agentgateway/agentgateway/controller/pkg/syncer"
 	"github.com/agentgateway/agentgateway/controller/pkg/utils/kubeutils"
 	"github.com/agentgateway/agentgateway/controller/pkg/utils/namespaces"
@@ -100,16 +100,6 @@ func New(opts Options) (*setup, error) {
 		Options: opts,
 	}
 
-	if s.ControllerName == "" {
-		s.ControllerName = wellknown.DefaultAgwControllerName
-	}
-	if s.AgentgatewayClassName == "" {
-		s.AgentgatewayClassName = wellknown.DefaultAgwClassName
-	}
-	if s.LeaderElectionID == "" {
-		s.LeaderElectionID = wellknown.LeaderElectionID
-	}
-
 	if s.GlobalSettings == nil {
 		var err error
 		s.GlobalSettings, err = apisettings.BuildSettings()
@@ -117,6 +107,18 @@ func New(opts Options) (*setup, error) {
 			slog.Error("error loading settings from env", "error", err)
 			return nil, err
 		}
+	}
+
+	// An explicit setup.Options value takes precedence; otherwise fall back to the
+	// env-backed Settings value, which defaults to the wellknown name via its struct tag.
+	if s.ControllerName == "" {
+		s.ControllerName = s.GlobalSettings.ControllerName
+	}
+	if s.AgentgatewayClassName == "" {
+		s.AgentgatewayClassName = s.GlobalSettings.AgentgatewayClassName
+	}
+	if s.LeaderElectionID == "" {
+		s.LeaderElectionID = wellknown.LeaderElectionID
 	}
 
 	if err := SetupLogging(s.GlobalSettings.LogLevel); err != nil {
@@ -148,7 +150,7 @@ func New(opts Options) (*setup, error) {
 		s.CtrlMgrOptions = func(ctx context.Context) *ctrl.Options {
 			return &ctrl.Options{
 				BaseContext:      func() context.Context { return ctx },
-				Scheme:           runtime.NewScheme(),
+				Scheme:           kube.IstioScheme,
 				PprofBindAddress: "",
 				// if you change the port here, also change the port "health" in the helmchart.
 				HealthProbeBindAddress: ":9093",
@@ -188,11 +190,6 @@ func (s *setup) Start(ctx context.Context) error {
 
 	mgr, err := ctrl.NewManager(s.RestConfig, *mgrOpts)
 	if err != nil {
-		return err
-	}
-
-	if err := schemes.AddToScheme(mgr.GetScheme()); err != nil {
-		slog.Error("unable to extend scheme", "error", err)
 		return err
 	}
 
@@ -240,6 +237,7 @@ func (s *setup) Start(ctx context.Context) error {
 	policySelector := policyselection.NewSelector(agwCollections.AgentgatewayPolicies, agwCollections.BackendTLSPolicies)
 	resolver := remotehttp.NewResolver(remotehttp.Inputs{
 		ConfigMaps:     agwCollections.ConfigMaps,
+		Secrets:        agwCollections.Secrets,
 		Services:       agwCollections.Services,
 		Backends:       agwCollections.Backends,
 		PolicySelector: policySelector,
@@ -248,7 +246,21 @@ func (s *setup) Start(ctx context.Context) error {
 	if persistedJWKS == nil {
 		persistedJWKS = jwks.NewPersistedEntries(s.APIClient, krtOpts, jwks.DefaultJwksStorePrefix, namespaces.GetPodNamespace())
 	}
-	jwksLookup := jwks.NewLookup(persistedJWKS, jwks.NewResolver(resolver))
+	referenceTypes := agwplugins.DefaultReferenceTypes(agwCollections)
+	refGrants := translator.BuildReferenceGrants(translator.ReferenceGrantsCollection(
+		agwCollections.ReferenceGrants,
+		referenceTypes.KnownFromReferences,
+		referenceTypes.KnownToReferences,
+		krtOpts.WithPrefix("jwks"),
+	))
+	jwksResolver := jwks.NewResolver(resolver, refGrants, agwCollections.Settings.BackendRefGrantMode)
+	jwksCollections := jwks.NewCollections(jwks.CollectionInputs{
+		AgentgatewayPolicies: agwCollections.AgentgatewayPolicies,
+		Backends:             agwCollections.Backends,
+		Resolver:             jwksResolver,
+		KrtOpts:              agwCollections.KrtOpts,
+	})
+	jwksLookup := jwks.NewLookup(persistedJWKS, jwksCollections.ResolvedOwners)
 
 	for _, mgrCfgFunc := range s.ExtraManagerConfig {
 		err := mgrCfgFunc(mgr)
@@ -273,7 +285,7 @@ func (s *setup) Start(ctx context.Context) error {
 
 	// build jwks store if it doesn't exist
 	if !runnablesRegistry.Contains(jwks.RunnableName) {
-		if err := buildJwksStore(ctx, mgr, s.APIClient, agwCollections, persistedJWKS, resolver); err != nil {
+		if err := buildJwksStore(ctx, mgr, s.APIClient, persistedJWKS, jwksCollections); err != nil {
 			return fmt.Errorf("error creating jwks store %w", err)
 		}
 	}
@@ -353,6 +365,7 @@ func (s *setup) buildSyncer(
 		s.AgentgatewayClassName,
 		s.ControllerName,
 		s.AdditionalGatewayClasses,
+		agwCollections.ClusterTrustBundles != nil,
 	)
 
 	slog.Info("initializing controller")
@@ -457,17 +470,9 @@ func buildJwksStore(
 	ctx context.Context,
 	mgr manager.Manager,
 	apiClient apiclient.Client,
-	agwCollections *agwplugins.AgwCollections,
 	persistedJWKS *jwks.PersistedEntries,
-	resolver remotehttp.Resolver,
+	jwksCollections jwks.Collections,
 ) error {
-	jwksCollections := jwks.NewCollections(jwks.CollectionInputs{
-		AgentgatewayPolicies: agwCollections.AgentgatewayPolicies,
-		Backends:             agwCollections.Backends,
-		Resolver:             jwks.NewResolver(resolver),
-		KrtOpts:              agwCollections.KrtOpts,
-	})
-
 	jwksStore := jwks.NewStore(jwksCollections.SharedRequests, persistedJWKS, jwks.DefaultJwksStorePrefix)
 	if err := mgr.Add(jwksStore); err != nil {
 		return err

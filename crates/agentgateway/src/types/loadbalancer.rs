@@ -12,6 +12,7 @@ use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
 use serde::ser::SerializeSeq;
 use tokio::time::sleep_until;
+use twox_hash::XxHash3_64;
 
 use crate::types::discovery::{
 	Endpoint, LoadBalancer, LoadBalancerMode, LoadBalancerScopes, Service, Workload,
@@ -20,23 +21,49 @@ use crate::*;
 
 type EndpointKey = Strng;
 
+// Fixed, non-secret domain separators for the two roles combined by rendezvous_hash. Using
+// different seeds means identical session and endpoint bytes do not produce identical prehashes
+// before they are XORed together. Any two distinct, fixed values would work; primality has no
+// special significance here. We use XXHash's recognizable PRIME64_1 and PRIME64_2 values, which
+// twox-hash declares inside its private xxhash3 module and therefore cannot be imported by users.
+// Keep these stable across replicas and releases: changing either value remaps affinity assignments.
+const AFFINITY_KEY_HASH_SEED: u64 = 0x9e37_79b1_85eb_ca87;
+const ENDPOINT_KEY_HASH_SEED: u64 = 0xc2b2_ae3d_27d4_eb4f;
+
+// Hash the arbitrary-length affinity value once per request. Endpoint selection then operates only
+// on this u64 and the cached endpoint hashes below.
+pub(crate) fn hash_affinity_key(value: &[u8]) -> u64 {
+	XxHash3_64::oneshot_with_seed(AFFINITY_KEY_HASH_SEED, value)
+}
+
+fn hash_endpoint_key(value: &[u8]) -> u64 {
+	XxHash3_64::oneshot_with_seed(ENDPOINT_KEY_HASH_SEED, value)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EndpointWithInfo<T> {
 	pub endpoint: Arc<T>,
 	pub info: Arc<EndpointInfo>,
 	pub capacity: u32,
+	/// Hash of the endpoint's stable key, computed with the endpoint so there is no uninitialized
+	/// state. Affinity selection therefore needs only an integer mix per candidate.
+	#[serde(skip)]
+	endpoint_hash: u64,
 }
 
 impl<T> EndpointWithInfo<T> {
-	pub fn new(ep: T) -> Self {
-		Self::with_capacity(ep, 1)
+	fn new(key: &EndpointKey, ep: T) -> Self {
+		Self::with_capacity(key, ep, 1)
 	}
 
-	pub fn with_capacity(ep: T, capacity: u32) -> Self {
+	fn with_capacity(key: &EndpointKey, ep: T, capacity: u32) -> Self {
+		// Endpoint identities change far less often than requests arrive. Pay for XXH3 at creation
+		// so the request hot path never reads and hashes an arbitrary-length endpoint key.
 		Self {
 			endpoint: Arc::new(ep),
 			info: Default::default(),
 			capacity,
+			endpoint_hash: hash_endpoint_key(key.as_bytes()),
 		}
 	}
 }
@@ -110,6 +137,7 @@ impl<T> EndpointGroup<T> {
 	/// Promote an endpoint to active, removing any prior rejected entry under the same key.
 	fn add(&mut self, key: EndpointKey, ep: EndpointWithInfo<T>) {
 		self.rejected.swap_remove(&key);
+		debug_assert_eq!(ep.endpoint_hash, hash_endpoint_key(key.as_bytes()));
 		let cap = ep.capacity;
 		self.active.insert(key, ep);
 		self.update_sampler(Some(cap));
@@ -202,7 +230,7 @@ impl EndpointSet<Endpoint> {
 			None => return, // Strict mode mismatch — drop
 		};
 		let key = ep.workload_uid.clone();
-		let ewi = EndpointWithInfo::with_capacity(ep, dest_workload.capacity);
+		let ewi = EndpointWithInfo::with_capacity(&key, ep, dest_workload.capacity);
 		self.event(EndpointEvent::Add(key, ewi, bucket))
 	}
 
@@ -213,6 +241,17 @@ impl EndpointSet<Endpoint> {
 		svc_port: u16,
 		override_dest: Option<SocketAddr>,
 	) -> Option<(Arc<Endpoint>, ActiveHandle, Arc<Workload>)> {
+		self.select_endpoint_with_affinity(workloads, svc, svc_port, override_dest, None)
+	}
+
+	pub fn select_endpoint_with_affinity(
+		&self,
+		workloads: &store::WorkloadStore,
+		svc: &Service,
+		svc_port: u16,
+		override_dest: Option<SocketAddr>,
+		affinity_key: Option<u64>,
+	) -> Option<(Arc<Endpoint>, ActiveHandle, Arc<Workload>)> {
 		let Some(target_port) = svc.ports.get(&svc_port).copied() else {
 			debug!("service {} does not have port {}", svc.hostname, svc_port);
 			return None;
@@ -220,9 +259,17 @@ impl EndpointSet<Endpoint> {
 
 		let c = match override_dest {
 			Some(o) => self.select_override(workloads, o)?,
-			None => self
-				.select_p2c(workloads, svc, svc_port, target_port)
-				.or_else(|| self.select_fallback(workloads, svc_port, target_port))?,
+			None => {
+				let (endpoint, info, workload) = self.select(affinity_key, |ewi, _| {
+					let workload = viable(workloads, target_port, svc_port, &ewi.endpoint)?;
+					Some((ewi.info.score(), workload))
+				})?;
+				Candidate {
+					endpoint,
+					info,
+					workload: workload.clone(),
+				}
+			},
 		};
 
 		let handle = svc
@@ -252,93 +299,59 @@ impl EndpointSet<Endpoint> {
 			})
 		})
 	}
+}
 
-	/// P2C: pick two random endpoints from the best non-empty bucket, return the
-	/// higher-scored one. Sampling with replacement (vs `rand::seq::index::sample`)
-	/// keeps the worst endpoint reachable instead of starving it of traffic.
-	///
-	/// sets of endpoints that define non-uniform capacity will use weighted sampling
-	/// when making the random picks.
-	fn select_p2c(
-		&self,
-		workloads: &store::WorkloadStore,
-		svc: &Service,
-		svc_port: u16,
-		target_port: u16,
-	) -> Option<Candidate> {
-		let iter = svc.endpoints.iter();
-		let index = iter.index();
-		if index.is_empty() {
-			return None;
+/// Comparable score representations for the two HRW paths. `select` chooses one path for
+/// the entire candidate set, so comparing different variants would indicate an implementation bug.
+#[derive(Clone, Copy)]
+enum RendezvousScore {
+	/// Equal-capacity fast path: the largest mixed hash is the rendezvous winner.
+	Unweighted(u64),
+	/// Weighted HRW score; larger weights win a proportionally larger keyspace.
+	Weighted(f64),
+}
+
+impl RendezvousScore {
+	fn total_cmp(self, other: Self) -> Ordering {
+		match (self, other) {
+			(Self::Unweighted(a), Self::Unweighted(b)) => a.cmp(&b),
+			(Self::Weighted(a), Self::Weighted(b)) => a.total_cmp(&b),
+			_ => unreachable!("all candidates in a group use the same rendezvous score type"),
 		}
-		let mut rng = rand::rng();
-		let (a, b) = match iter.sampler() {
-			Some(Sampler::Drained) => return None,
-			Some(Sampler::Weighted(dist)) => (dist.sample(&mut rng), dist.sample(&mut rng)),
-			Some(Sampler::Uniform) | None => {
-				let len = index.len();
-				(rng.random_range(0..len), rng.random_range(0..len))
-			},
-		};
-		[a, b]
-			.into_iter()
-			.filter_map(|idx| {
-				let (_, ewi) = index.get_index(idx).expect("index already checked");
-				let wl = viable(workloads, target_port, svc_port, &ewi.endpoint)?;
-				Some(Candidate {
-					endpoint: ewi.endpoint.clone(),
-					info: ewi.info.clone(),
-					workload: wl,
-				})
-			})
-			.max_by(|a, b| a.info.score().total_cmp(&b.info.score()))
-	}
-
-	/// Slow fallback when P2C finds nothing viable: scan buckets in locality order
-	/// and take the best-scored match in the first bucket that yields any.
-	/// Per-bucket: prefer active, fall back to rejected when active is empty.
-	/// Fully-drained buckets (`sampler.is_drained()` — every active endpoint at
-	/// capacity=0) are skipped entirely: the operator's drain signal supersedes
-	/// the rejected-set fallback. Partially-drained buckets are scanned, but
-	/// individual cap=0 endpoints are filtered out.
-	fn select_fallback(
-		&self,
-		workloads: &store::WorkloadStore,
-		svc_port: u16,
-		target_port: u16,
-	) -> Option<Candidate> {
-		self.buckets.iter().find_map(|bucket| {
-			let group = bucket.load_full();
-			if group.sampler.is_drained() {
-				return None;
-			}
-			let map = if !group.active.is_empty() {
-				&group.active
-			} else {
-				&group.rejected
-			};
-			map
-				.iter()
-				.filter_map(|(_, ewi)| {
-					let wl = viable(workloads, target_port, svc_port, &ewi.endpoint)?;
-					Some(Candidate {
-						endpoint: ewi.endpoint.clone(),
-						info: ewi.info.clone(),
-						workload: wl,
-					})
-				})
-				.max_by(|a, b| a.info.score().total_cmp(&b.info.score()))
-		})
 	}
 }
 
-fn viable(
-	workloads: &store::WorkloadStore,
+/// SplitMix64's finalizer, used as a fast deterministic hash of the two pre-hashed inputs. This is
+/// the per-candidate hot path; XXH3 has already processed both arbitrary-length byte strings.
+/// The hashes use separate seeds; with either fixed, XOR is a one-to-one translation of the other
+/// and loses no entropy. SplitMix64 then avalanches the combined value.
+#[inline]
+fn rendezvous_hash(affinity_key: u64, endpoint_hash: u64) -> u64 {
+	let mut value = affinity_key ^ endpoint_hash;
+	// Constants and algorithm from https://rosettacode.org/wiki/Pseudo-random_numbers/Splitmix64
+	value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+	value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+	value ^ (value >> 31)
+}
+
+fn weighted_rendezvous_score(affinity_key: u64, endpoint_hash: u64, weight: u32) -> f64 {
+	let hash = rendezvous_hash(affinity_key, endpoint_hash);
+	// Use the 53 bits exactly representable by f64 and place the value at the center of its bucket.
+	// This maps into the open interval (0, 1), avoiding both ln(0) and division by -ln(1).
+	let uniform = ((hash >> 11) as f64 + 0.5) / ((1_u64 << 53) as f64);
+	// This is weighted rendezvous hashing's exponential-race score. Taking the maximum assigns an
+	// endpoint a fraction of keys proportional to its weight while retaining minimal remapping when
+	// the endpoint set changes.
+	f64::from(weight) / -uniform.ln()
+}
+
+fn viable<'a>(
+	workloads: &'a store::WorkloadStore,
 	target_port: u16,
 	svc_port: u16,
 	endpoint: &Arc<Endpoint>,
-) -> Option<Arc<Workload>> {
-	let Some(wl) = workloads.find_uid(&endpoint.workload_uid) else {
+) -> Option<&'a Arc<Workload>> {
+	let Some(wl) = workloads.find_uid_ref(&endpoint.workload_uid) else {
 		debug!("failed to fetch workload for {}", endpoint.workload_uid);
 		return None;
 	};
@@ -529,11 +542,10 @@ impl<T: Clone + Sync + Send + 'static> EndpointSet<T> {
 		let buckets = initial_set
 			.into_iter()
 			.map(|items| {
-				let active = IndexMap::from_iter(
-					items
-						.into_iter()
-						.map(|(k, v)| (k, EndpointWithInfo::new(v))),
-				);
+				let active = IndexMap::from_iter(items.into_iter().map(|(key, endpoint)| {
+					let endpoint = EndpointWithInfo::new(&key, endpoint);
+					(key, endpoint)
+				}));
 				let eg = EndpointGroup::from_pools(active, IndexMap::new());
 				Arc::new(ArcSwap::new(Arc::new(eg)))
 			})
@@ -628,6 +640,134 @@ impl<T: Clone + Sync + Send + 'static> EndpointSet<T> {
 		ActiveEndpointsIter(self.best_bucket())
 	}
 
+	/// The mean health of the endpoints in the first bucket with an endpoint that is not evicted or
+	/// drained, counting evicted endpoints as 0, or `None` when there is no such endpoint. Drained
+	/// endpoints are excluded, matching `select`.
+	pub fn mean_health(&self) -> Option<f64> {
+		self.buckets.iter().find_map(|b| {
+			let group = b.load();
+			if group.sampler.is_drained() {
+				return None;
+			}
+			let (active, total) = group
+				.active
+				.values()
+				.filter(|e| e.capacity > 0)
+				.fold((0usize, 0.0), |(n, sum), e| {
+					(n + 1, sum + e.info.health_score())
+				});
+			let rejected = group.rejected.values().filter(|e| e.capacity > 0).count();
+			(active > 0).then(|| total / (active + rejected) as f64)
+		})
+	}
+
+	/// Selects an endpoint accepted by `usable`, which returns the endpoint's score. Its second
+	/// argument is set for the last-resort scan.
+	///
+	/// Without an affinity key, two random endpoints are sampled from the best bucket (weighted by
+	/// capacity) and the higher-scored usable one wins. Sampling with replacement (vs
+	/// `rand::seq::index::sample`) keeps the worst endpoint reachable instead of starving it of
+	/// traffic. Otherwise, the first bucket with a usable active endpoint wins, taking the
+	/// higher-scored of two random usable endpoints or, with an affinity key, the rendezvous hash
+	/// winner. Failing that, the last-resort scan does the same over every endpoint, including
+	/// rejected ones.
+	pub fn select<C>(
+		&self,
+		affinity_key: Option<u64>,
+		usable: impl Fn(&EndpointWithInfo<T>, bool) -> Option<(f64, C)>,
+	) -> Option<(Arc<T>, Arc<EndpointInfo>, C)> {
+		if affinity_key.is_none() {
+			let iter = self.iter();
+			let index = iter.index();
+			if !index.is_empty() {
+				let mut rng = rand::rng();
+				let picks = match iter.sampler() {
+					Some(Sampler::Drained) => None,
+					Some(Sampler::Weighted(dist)) => Some((dist.sample(&mut rng), dist.sample(&mut rng))),
+					Some(Sampler::Uniform) | None => {
+						let len = index.len();
+						Some((rng.random_range(0..len), rng.random_range(0..len)))
+					},
+				};
+				if let Some((a, b)) = picks {
+					let last_resort = !iter.is_active_phase();
+					let pick = |idx: usize| {
+						let (_, ewi) = index.get_index(idx).expect("index already checked");
+						let (score, c) = usable(ewi, last_resort)?;
+						Some((ewi, score, c))
+					};
+					let found = [Some(a), (a != b).then_some(b)]
+						.into_iter()
+						.flatten()
+						.filter_map(pick)
+						.max_by(|x, y| x.1.total_cmp(&y.1));
+					if let Some((ewi, _, c)) = found {
+						return Some((ewi.endpoint.clone(), ewi.info.clone(), c));
+					}
+				}
+			}
+		}
+
+		[false, true].into_iter().find_map(|last_resort| {
+			self.buckets.iter().find_map(|bucket| {
+				let group = bucket.load_full();
+				if group.sampler.is_drained() {
+					return None;
+				}
+				let endpoints = || {
+					let rejected = last_resort.then(|| group.rejected.values());
+					group.active.values().chain(rejected.into_iter().flatten())
+				};
+				let candidates = endpoints()
+					.filter(|ewi| ewi.capacity > 0)
+					.filter_map(|ewi| {
+						let (score, c) = usable(ewi, last_resort)?;
+						Some((ewi, score, c))
+					});
+				let (ewi, c) = match affinity_key {
+					None => {
+						let mut candidates = candidates.collect::<Vec<_>>();
+						if candidates.is_empty() {
+							return None;
+						}
+						let mut rng = rand::rng();
+						let a = rng.random_range(0..candidates.len());
+						let b = rng.random_range(0..candidates.len());
+						let best = if candidates[a].1 >= candidates[b].1 {
+							a
+						} else {
+							b
+						};
+						let (ewi, _, c) = candidates.swap_remove(best);
+						(ewi, c)
+					},
+					Some(key) => {
+						// For weight=1, weight / -ln(u) is strictly increasing in u, so comparing the raw
+						// hash chooses exactly the same endpoint while avoiding an f64 conversion and ln()
+						// for every candidate. A whole candidate set uses one score representation.
+						let unit_weights = endpoints().all(|ewi| ewi.capacity == 1);
+						candidates
+							.map(|(ewi, _, c)| {
+								let score = if unit_weights {
+									RendezvousScore::Unweighted(rendezvous_hash(key, ewi.endpoint_hash))
+								} else {
+									RendezvousScore::Weighted(weighted_rendezvous_score(
+										key,
+										ewi.endpoint_hash,
+										ewi.capacity,
+									))
+								};
+								(ewi, score, c)
+							})
+							.max_by(|x, y| x.1.total_cmp(y.1))
+							.map(|(ewi, _, c)| (ewi, c))?
+					},
+				};
+				Some((ewi.endpoint.clone(), ewi.info.clone(), c))
+			})
+		})
+	}
+
 	/// Visit every endpoint, returning the first `Some` produced by `f`. Active
 	/// endpoints from all buckets are visited before any rejected endpoint, e.g.:
 	///   active in bucket 0
@@ -661,7 +801,8 @@ impl<T: Clone + Sync + Send + 'static> EndpointSet<T> {
 	}
 
 	pub fn insert_key(&self, key: EndpointKey, ep: T, bucket: usize) {
-		self.event(EndpointEvent::Add(key, EndpointWithInfo::new(ep), bucket))
+		let endpoint = EndpointWithInfo::new(&key, ep);
+		self.event(EndpointEvent::Add(key, endpoint, bucket))
 	}
 	pub fn remove(&self, key: EndpointKey) {
 		self.event(EndpointEvent::Delete(key))
@@ -975,12 +1116,14 @@ impl ActiveHandle {
 	pub fn finish_request(
 		self,
 		success: bool,
-		latency: Duration,
+		latency: Option<Duration>,
 		eviction_time: Option<Duration>,
 		restore_health: Option<f64>,
 	) {
 		if success {
-			self.info.request_latency.record(latency.as_secs_f64());
+			if let Some(latency) = latency {
+				self.info.request_latency.record(latency.as_secs_f64());
+			}
 			self.info.health.record(1.0);
 			self
 				.info
@@ -1088,9 +1231,95 @@ impl<T> ActiveEndpointsIter<T> {
 	}
 }
 
+#[cfg(feature = "internal_benches")]
+mod benches {
+	use divan::{Bencher, black_box};
+
+	use super::*;
+
+	fn affinity_fixture(
+		endpoint_count: usize,
+		capacity: impl Fn(usize) -> u32,
+	) -> (EndpointSet<Endpoint>, store::DiscoveryStore) {
+		let endpoints = EndpointSet::new_empty(1);
+		let mut discovery = store::DiscoveryStore::new();
+		let ranker = LocalityRanker::new(None, None);
+
+		for i in 0..endpoint_count {
+			let uid: Strng = format!("affinity-bench-{i:04}").into();
+			let capacity = capacity(i);
+			let workload = Arc::new(Workload {
+				uid: uid.clone(),
+				capacity,
+				..Default::default()
+			});
+			discovery.workloads.insert(workload.clone());
+			endpoints.insert(
+				Endpoint {
+					workload_uid: uid,
+					port: HashMap::from([(80, 8080)]),
+					status: crate::types::discovery::HealthStatus::Healthy,
+				},
+				&workload,
+				&ranker,
+			);
+		}
+
+		(endpoints, discovery)
+	}
+
+	/// Measures the common equal-weight path, which uses integer rendezvous scores and avoids
+	/// computing a logarithm for each endpoint.
+	#[divan::bench(args = [1_usize, 4, 16, 64, 256, 1024])]
+	fn select_affinity_uniform(b: Bencher, endpoint_count: usize) {
+		let (endpoints, discovery) = affinity_fixture(endpoint_count, |_| 1);
+		let affinity_key = hash_affinity_key(b"affinity-benchmark-client");
+
+		b.bench_local(|| {
+			black_box(endpoints.select(Some(black_box(affinity_key)), |ewi, _| {
+				let workload = viable(&discovery.workloads, 8080, 80, &ewi.endpoint)?;
+				Some((ewi.info.score(), workload.clone()))
+			}))
+		});
+	}
+
+	/// Measures weighted affinity selection with capacities cycling through 1, 2, 3, and 4.
+	#[divan::bench(args = [1_usize, 4, 16, 64, 256, 1024])]
+	fn select_affinity_weighted(b: Bencher, endpoint_count: usize) {
+		let (endpoints, discovery) = affinity_fixture(endpoint_count, |i| (i % 4 + 1) as u32);
+		let affinity_key = hash_affinity_key(b"affinity-benchmark-client");
+
+		b.bench_local(|| {
+			black_box(endpoints.select(Some(black_box(affinity_key)), |ewi, _| {
+				let workload = viable(&discovery.workloads, 8080, 80, &ewi.endpoint)?;
+				Some((ewi.info.score(), workload.clone()))
+			}))
+		});
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn rendezvous_score_is_stable_and_respects_weight() {
+		let affinity_key = hash_affinity_key(b"client-a");
+		let endpoint_a = hash_endpoint_key(b"endpoint-a");
+		let first = weighted_rendezvous_score(affinity_key, endpoint_a, 1);
+		assert_eq!(
+			first,
+			weighted_rendezvous_score(affinity_key, endpoint_a, 1)
+		);
+		assert_eq!(
+			first * 4.0,
+			weighted_rendezvous_score(affinity_key, endpoint_a, 4)
+		);
+		assert_ne!(
+			first,
+			weighted_rendezvous_score(affinity_key, hash_endpoint_key(b"endpoint-b"), 1)
+		);
+	}
 
 	// --- Ewma ---
 
@@ -1202,6 +1431,21 @@ mod tests {
 		assert_eq!(info.times_ejected(), 0);
 	}
 
+	#[test]
+	fn mean_health_includes_all_active_service_endpoints() {
+		let eps = EndpointSet::new(vec![vec![("pod1".into(), ()), ("pod2".into(), ())]]);
+		eps
+			.best_bucket()
+			.active
+			.get("pod1")
+			.unwrap()
+			.info
+			.health
+			.set(0.5);
+		assert_eq!(eps.mean_health(), Some(0.75));
+		assert_eq!(EndpointSet::<()>::new_empty(1).mean_health(), None);
+	}
+
 	// --- EndpointSet eviction integration ---
 
 	#[tokio::test]
@@ -1220,7 +1464,7 @@ mod tests {
 		let handle = eps.start_request(key.clone(), &info);
 		handle.finish_request(
 			false,
-			Duration::from_millis(10),
+			Some(Duration::from_millis(10)),
 			Some(Duration::from_millis(100)),
 			Some(1.0),
 		);
@@ -1250,7 +1494,7 @@ mod tests {
 		// First failure starts a 100ms eviction window.
 		eps.start_request(key.clone(), &info).finish_request(
 			false,
-			Duration::from_millis(10),
+			Some(Duration::from_millis(10)),
 			Some(Duration::from_millis(100)),
 			Some(1.0),
 		);
@@ -1260,7 +1504,7 @@ mod tests {
 		// the eviction CAS no-ops, so counting it would inflate the multiplier.
 		eps.start_request(key.clone(), &info).finish_request(
 			false,
-			Duration::from_millis(10),
+			Some(Duration::from_millis(10)),
 			Some(Duration::from_millis(100)),
 			Some(1.0),
 		);
@@ -1282,7 +1526,7 @@ mod tests {
 		let handle = eps.start_request(key.clone(), &info);
 		handle.finish_request(
 			false,
-			Duration::from_millis(10),
+			Some(Duration::from_millis(10)),
 			Some(Duration::from_millis(100)),
 			Some(0.0),
 		);
@@ -1319,7 +1563,7 @@ mod tests {
 		let handle = eps.start_request(key.clone(), &info);
 		handle.finish_request(
 			false,
-			Duration::from_millis(10),
+			Some(Duration::from_millis(10)),
 			Some(Duration::from_millis(100)),
 			None,
 		);
@@ -1425,11 +1669,19 @@ mod tests {
 	) -> EndpointGroup<&'static str> {
 		let active_map = active
 			.iter()
-			.map(|v| ((*v).into(), EndpointWithInfo::new(*v)))
+			.map(|v| {
+				let key = (*v).into();
+				let endpoint = EndpointWithInfo::new(&key, *v);
+				(key, endpoint)
+			})
 			.collect();
 		let rejected_map = rejected
 			.iter()
-			.map(|v| ((*v).into(), EndpointWithInfo::new(*v)))
+			.map(|v| {
+				let key = (*v).into();
+				let endpoint = EndpointWithInfo::new(&key, *v);
+				(key, endpoint)
+			})
 			.collect();
 		EndpointGroup::from_pools(active_map, rejected_map)
 	}
@@ -1654,9 +1906,16 @@ mod tests {
 		let mut map = IndexMap::new();
 		for (i, &cap) in caps.iter().enumerate() {
 			let key: Strng = format!("ep{i}").into();
-			map.insert(key, EndpointWithInfo::with_capacity((), cap));
+			let endpoint = EndpointWithInfo::with_capacity(&key, (), cap);
+			map.insert(key, endpoint);
 		}
 		map
+	}
+
+	fn add_with_capacity(group: &mut EndpointGroup<()>, key: &'static str, capacity: u32) {
+		let key = key.into();
+		let endpoint = EndpointWithInfo::with_capacity(&key, (), capacity);
+		group.add(key, endpoint);
 	}
 
 	#[test]
@@ -1738,20 +1997,20 @@ mod tests {
 	#[test]
 	fn build_sampler_reflects_active_state() {
 		let mut group = EndpointGroup::<()>::default();
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 1));
-		group.add("b".into(), EndpointWithInfo::with_capacity((), 1));
+		add_with_capacity(&mut group, "a", 1);
+		add_with_capacity(&mut group, "b", 1);
 		assert!(matches!(group.sampler, Sampler::Uniform));
 
 		// Replace "a" with cap=3 — now mixed, should become Weighted.
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 3));
+		add_with_capacity(&mut group, "a", 3);
 		let Sampler::Weighted(dist) = &group.sampler else {
 			panic!("expected Weighted, got {:?}", group.sampler);
 		};
 		assert_eq!(dist.weights().collect::<Vec<_>>(), vec![3u64, 1]);
 
 		// Drain everything — should become Drained.
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 0));
-		group.add("b".into(), EndpointWithInfo::with_capacity((), 0));
+		add_with_capacity(&mut group, "a", 0);
+		add_with_capacity(&mut group, "b", 0);
 		assert!(group.sampler.is_drained());
 	}
 
@@ -1760,10 +2019,10 @@ mod tests {
 		// Common XDS case: all endpoints share the default cap=1. Adds and
 		// deletes should leave the sampler as Uniform.
 		let mut group = EndpointGroup::<()>::default();
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 1));
+		add_with_capacity(&mut group, "a", 1);
 		assert!(matches!(group.sampler, Sampler::Uniform));
 
-		group.add("b".into(), EndpointWithInfo::with_capacity((), 1));
+		add_with_capacity(&mut group, "b", 1);
 		assert!(matches!(group.sampler, Sampler::Uniform));
 
 		group.remove(&Strng::from("b"));
@@ -1774,20 +2033,20 @@ mod tests {
 	fn update_sampler_rebuilds_on_cap_mismatch() {
 		// Adding a cap=2 endpoint to a Uniform group must transition to Weighted.
 		let mut group = EndpointGroup::<()>::default();
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 1));
+		add_with_capacity(&mut group, "a", 1);
 		assert!(matches!(group.sampler, Sampler::Uniform));
 
-		group.add("b".into(), EndpointWithInfo::with_capacity((), 2));
+		add_with_capacity(&mut group, "b", 2);
 		assert!(matches!(group.sampler, Sampler::Weighted(_)));
 	}
 
 	#[test]
 	fn update_sampler_drained_stays_drained_on_zero_cap_add() {
 		let mut group = EndpointGroup::<()>::default();
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 0));
+		add_with_capacity(&mut group, "a", 0);
 		assert!(matches!(group.sampler, Sampler::Drained));
 
-		group.add("b".into(), EndpointWithInfo::with_capacity((), 0));
+		add_with_capacity(&mut group, "b", 0);
 		assert!(matches!(group.sampler, Sampler::Drained));
 	}
 
@@ -1795,7 +2054,7 @@ mod tests {
 	fn update_sampler_remove_last_uniform_stays_uniform() {
 		// Deleting the last active entry leaves the sampler as Uniform
 		let mut group = EndpointGroup::<()>::default();
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 1));
+		add_with_capacity(&mut group, "a", 1);
 
 		group.remove(&Strng::from("a"));
 		assert!(matches!(group.sampler, Sampler::Uniform));
@@ -1807,17 +2066,17 @@ mod tests {
 		// Setup: one cap=0 endpoint → sampler is Drained.
 		// Action: remove that endpoint.
 		// Expect: sampler must NOT stay Drained. A drained sampler tells
-		// select_fallback to skip the whole bucket, which would also skip
+		// select to skip the whole bucket, which would also skip
 		// the rejected pool — the wrong behavior when active is empty.
 		let mut group = EndpointGroup::<()>::default();
-		group.add("a".into(), EndpointWithInfo::with_capacity((), 0));
+		add_with_capacity(&mut group, "a", 0);
 		assert!(matches!(group.sampler, Sampler::Drained));
 
 		group.remove(&Strng::from("a"));
 		assert!(
 			!group.sampler.is_drained(),
 			"sampler stayed drained after removing the last cap=0 endpoint; \
-			 select_fallback would now skip this bucket's rejected pool"
+			 select would now skip this bucket's rejected pool"
 		);
 	}
 

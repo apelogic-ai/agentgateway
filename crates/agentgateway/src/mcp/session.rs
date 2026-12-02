@@ -8,14 +8,16 @@ use ::http::StatusCode;
 use ::http::header::CONTENT_TYPE;
 use ::http::request::Parts;
 use agent_core::prelude::AssertSize;
+use agent_core::strng::Strng;
 use agent_core::version::BuildInfo;
 use anyhow::anyhow;
 use futures_util::StreamExt;
 use headers::HeaderMapExt;
+use http_body_util::BodyExt as _;
 use rmcp::model::{
-	ClientInfo, ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, GetMeta,
+	ClientConfig, ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, GetMeta,
 	Implementation, InitializeRequest, JsonRpcRequest, ProtocolVersion, Reference, RequestId,
-	ServerJsonRpcMessage,
+	RequestMetaObject, ServerJsonRpcMessage,
 };
 use rmcp::transport::common::http_header::{EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE};
 use sse_stream::{KeepAlive, Sse, SseBody, SseStream};
@@ -25,11 +27,17 @@ use crate::http::Response;
 use crate::mcp::handler::{Relay, RelayInputs, ResolveKind};
 use crate::mcp::mergestream::Messages;
 use crate::mcp::streamablehttp::{ServerSseMessage, StreamableHttpPostResponse};
+use crate::mcp::subscriptions::ResourceSubscription;
 use crate::mcp::upstream::{IncomingRequestContext, UpstreamError};
 use crate::mcp::{ClientError, rbac};
 use crate::proxy::ProxyError;
-use crate::telemetry::log::{AsyncLog, SpanWriteOnDrop};
+use crate::telemetry::log::AsyncLog;
+use crate::types::agent::ResourceName;
 use crate::{mcp, *};
+
+// send_internal is awaited inline, so its size can enlarge every send future that awaits it.
+// A larger future usually means some value is now held across an await.
+const SEND_INTERNAL_FUTURE_SIZE: usize = 6 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -37,11 +45,15 @@ pub struct Session {
 	relay: Arc<Relay>,
 	pub id: Arc<str>,
 	tx: Option<Sender<ServerJsonRpcMessage>>,
+	// Stateless requests still use Session internally, but this ID is not an MCP protocol session
+	// ID: it is neither registered nor sent to the client and must not appear in access logs.
+	synthetic: bool,
 }
 
 #[derive(Debug, Clone)]
 struct SessionEntry {
 	session: Session,
+	backend_id: ResourceName,
 	last_access: Instant,
 	idle_ttl: Duration,
 }
@@ -52,7 +64,7 @@ impl Session {
 	/// send a message to upstream server(s)
 	pub async fn send(
 		&mut self,
-		parts: Parts,
+		ctx: IncomingRequestContext,
 		message: ClientJsonRpcMessage,
 	) -> Result<Response, ProxyError> {
 		let req_id = match &message {
@@ -60,8 +72,8 @@ impl Session {
 			_ => None,
 		};
 		let res = self
-			.send_internal(parts, message)
-			.assert_size::<{ 6 * 1024 }>()
+			.send_internal(ctx, message)
+			.assert_size::<{ SEND_INTERNAL_FUTURE_SIZE }>()
 			.await;
 		Self::handle_error(req_id, res, false).await
 	}
@@ -74,7 +86,7 @@ impl Session {
 	/// handshake.
 	pub async fn stateless_send_and_initialize(
 		&mut self,
-		parts: Parts,
+		ctx: IncomingRequestContext,
 		message: ClientJsonRpcMessage,
 		initialize_upstream: bool,
 	) -> Result<Response, ProxyError> {
@@ -86,37 +98,74 @@ impl Session {
 			ClientJsonRpcMessage::Request(r) if matches!(r.request, ClientRequest::InitializeRequest(_)));
 		if initialize_upstream && !is_init {
 			let mut client_info = get_client_info();
-			if let Some(protocol_version) =
-				crate::mcp::streamablehttp::protocol_version_header(&parts.headers, req_id.clone(), true)?
-			{
+			if let Some(protocol_version) = crate::mcp::streamablehttp::protocol_version_header(
+				ctx.request.headers(),
+				req_id.clone(),
+				true,
+			)? {
 				client_info.protocol_version = protocol_version;
 			}
-			let init_request = rmcp::model::InitializeRequest::new(client_info);
-			let request_type = match &message {
+			let request = match &message {
 				ClientJsonRpcMessage::Request(r) => Some(&r.request),
 				_ => None,
 			};
-			match request_type {
-				// Initialize only the target named by a prefixed call. With prefixMode: never,
-				// the list request used to find that target requires every target to be initialized.
-				Some(ClientRequest::CallToolRequest(_)) | Some(ClientRequest::GetPromptRequest(_))
-					if !self.relay.needs_resolution() =>
-				{
-					let name = match request_type {
-						Some(ClientRequest::CallToolRequest(ctr)) => ctr.params.name.to_string(),
-						Some(ClientRequest::GetPromptRequest(gpr)) => gpr.params.name.clone(),
-						_ => unreachable!("match arm guarantees single-target request type"),
-					};
-					let (service_name, _) = match self.relay.parse_resource_name(&name) {
-						Ok(target) => target,
-						Err(err) => return Self::handle_error(req_id.clone(), Err(err), false).await,
-					};
+			if matches!(
+				request,
+				Some(
+					ClientRequest::ListSkillsRequest(_)
+						| ClientRequest::GetSkillRequest(_)
+						| ClientRequest::ReadResourceDirectoryRequest(_)
+				)
+			) {
+				client_info
+					.capabilities
+					.extensions
+					.get_or_insert_default()
+					.insert(
+						rmcp::model::SKILLS_EXTENSION_ID.to_string(),
+						Default::default(),
+					);
+			}
+			let init_request = rmcp::model::InitializeRequest::new(client_info);
+			// Initialize only the owner of a directly addressed request. Unprefixed
+			// tool and prompt lookups still need every target initialized.
+			let name = match request {
+				Some(ClientRequest::CallToolRequest(r)) => Some(&*r.params.name),
+				Some(ClientRequest::GetPromptRequest(r)) => Some(r.params.name.as_str()),
+				_ => None,
+			};
+			let uri = match request {
+				Some(ClientRequest::ReadResourceRequest(r)) => Some(&r.params.uri),
+				Some(ClientRequest::GetSkillRequest(r)) => Some(&r.params.uri),
+				Some(ClientRequest::ReadResourceDirectoryRequest(r)) => Some(&r.params.uri),
+				_ => None,
+			};
+			let target = if let Some(uri) = uri {
+				Some(self.relay.parse_resource_uri(uri).map(|(target, _)| target))
+			} else {
+				name.filter(|_| !self.relay.needs_resolution()).map(|name| {
+					self
+						.relay
+						.parse_resource_name(name)
+						.map(|(target, _)| target)
+				})
+			};
+			match target {
+				Some(Ok(service_name)) => {
 					let res = self
-						.send_init_single(parts.clone(), init_request, service_name)
+						.send_init_single(ctx.clone(), init_request, service_name)
 						.await;
 					if let Some(sessions) = self.relay.get_sessions() {
 						let s = http::sessionpersistence::SessionState::MCP(
-							http::sessionpersistence::MCPSessionState::new(sessions),
+							http::sessionpersistence::MCPSessionState::new(
+								sessions,
+								self
+									.relay
+									.backend_id
+									.as_ref()
+									.filter(|_| matches!(self.encoder, http::sessionpersistence::Encoder::Aes(_)))
+									.map(ToString::to_string),
+							),
 						);
 						if let Ok(id) = s.encode(&self.encoder) {
 							self.id = id.into();
@@ -127,17 +176,18 @@ impl Session {
 					let _ = Self::handle_error(
 						None,
 						self
-							.send_initialized_notification_single(parts.clone(), service_name)
+							.send_initialized_notification_single(ctx.clone(), service_name)
 							.await,
 						false,
 					)
 					.await?;
 				},
-				_ => {
+				Some(Err(err)) => return Self::handle_error(req_id, Err(err), false).await,
+				None => {
 					// We should fan out the initialize request to all MCP servers
 					let _ = self
 						.send(
-							parts.clone(),
+							ctx.clone(),
 							ClientJsonRpcMessage::request(init_request.into(), RequestId::Number(0)),
 						)
 						.await?;
@@ -148,17 +198,17 @@ impl Session {
 						}
 						.into(),
 					);
-					let _ = self.send(parts.clone(), notification).await?;
+					let _ = self.send(ctx.clone(), notification).await?;
 				},
 			}
 		}
 		// Now we can send the message like normal (if it's tools/call, it'll go to the initialized target)
 		if initialize_upstream {
-			return self.send(parts, message).await;
+			return self.send(ctx, message).await;
 		}
 		let res = self
-			.send_internal(parts, message)
-			.assert_size::<{ 6 * 1024 }>()
+			.send_internal(ctx, message)
+			.assert_size::<{ SEND_INTERNAL_FUTURE_SIZE }>()
 			.await;
 		match res {
 			// Modern requests are never part of a legacy session, so method-not-found can use its
@@ -170,25 +220,28 @@ impl Session {
 		}
 	}
 
-	pub fn with_inputs(mut self, inputs: RelayInputs) -> Self {
-		self.relay = Arc::new(self.relay.with_policies(inputs.policies));
-		self
+	pub fn with_inputs(
+		mut self,
+		inputs: RelayInputs,
+		ctx: &IncomingRequestContext,
+	) -> Result<Self, mcp::Error> {
+		self.relay = Arc::new(inputs.build(ctx, Some(&self.relay))?);
+		Ok(self)
 	}
 
 	async fn authorize_prompt_request<'a, 'b: 'a>(
 		&'a self,
 		name: &'b str,
-		method: &str,
-		span: &mut SpanWriteOnDrop,
+		method: &Strng,
 		log: &AsyncLog<mcp::MCPInfo>,
 		cel: &rbac::CelExecWrapper,
 		ctx: &IncomingRequestContext,
+		meta: Option<&RequestMetaObject>,
 	) -> Result<(Cow<'a, str>, &'b str), UpstreamError> {
 		let (service_name, prompt) = self
 			.relay
-			.resolve_resource_name(ResolveKind::Prompt, name, ctx)
+			.resolve_resource_name(ResolveKind::Prompt, name, ctx, meta)
 			.await?;
-		span.rename_span(format!("{method} {service_name}"));
 		log.non_atomic_mutate(|l| {
 			l.set_prompt(service_name.to_string(), prompt.to_string());
 		});
@@ -197,6 +250,7 @@ impl Session {
 				service_name.to_string(),
 				prompt.to_string(),
 			)),
+			method,
 			cel,
 		) {
 			return Err(UpstreamError::Authorization {
@@ -211,12 +265,10 @@ impl Session {
 		&self,
 		service_name: &str,
 		uri: &str,
-		method: &str,
-		span: &mut SpanWriteOnDrop,
+		method: &Strng,
 		log: &AsyncLog<mcp::MCPInfo>,
 		cel: &rbac::CelExecWrapper,
 	) -> Result<(), UpstreamError> {
-		span.rename_span(format!("{method} {service_name}"));
 		log.non_atomic_mutate(|l| {
 			l.set_resource(service_name.to_string(), uri.to_string());
 		});
@@ -225,6 +277,7 @@ impl Session {
 				service_name.to_string(),
 				uri.to_string(),
 			)),
+			method,
 			cel,
 		) {
 			return Err(UpstreamError::Authorization {
@@ -235,27 +288,63 @@ impl Session {
 		Ok(())
 	}
 
+	// task_id here is the resolved upstream id, not the client-visible `target+id` form.
+	#[allow(clippy::too_many_arguments)]
+	async fn authorize_task_request<P>(
+		&self,
+		service_name: &str,
+		task_id: &str,
+		method: &Strng,
+		params: &mut P,
+		extensions: &mut rmcp::model::Extensions,
+		ctx: &mut IncomingRequestContext,
+		log: &AsyncLog<mcp::MCPInfo>,
+	) -> Result<(), UpstreamError>
+	where
+		P: mcp::guardrails::GuardrailParams,
+	{
+		log.non_atomic_mutate(|l| {
+			l.set_task(service_name.to_string(), task_id.to_string());
+		});
+		self
+			.authorize_with_ctx(
+				service_name,
+				method,
+				params,
+				extensions,
+				ctx,
+				rbac::ResourceType::Task(rbac::ResourceId::new(
+					service_name.to_string(),
+					task_id.to_string(),
+				)),
+				"task",
+				task_id,
+			)
+			.await
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	async fn authorize_with_ctx<P>(
 		&self,
 		backend: &str,
-		method: &str,
+		method: &Strng,
 		params: &mut P,
+		extensions: &mut rmcp::model::Extensions,
 		ctx: &mut IncomingRequestContext,
 		res: rbac::ResourceType,
 		resource_type: &str,
 		resource_name: &str,
 	) -> Result<(), UpstreamError>
 	where
-		P: serde::Serialize + serde::de::DeserializeOwned,
+		P: mcp::guardrails::GuardrailParams,
 	{
 		// run guardrails before other policies, as it may add context to CEL
 		self
 			.relay
-			.maybe_run_guardrails_call_request(backend, method, params, ctx)
+			.maybe_run_guardrails_call_request(backend, method, params, extensions, ctx)
 			.await?;
-		let cel = rbac::CelExecWrapper::new(ctx.as_request().map(|_| ()));
-		if self.relay.policies.validate(&res, &cel) {
+		let cel = rbac::CelExecWrapper::from(ctx.clone());
+		if self.relay.policies.validate(&res, method, &cel) {
 			Ok(())
 		} else {
 			Err(UpstreamError::Authorization {
@@ -274,11 +363,11 @@ impl Session {
 	/// delete any active sessions
 	pub async fn delete_session(&self, parts: Parts) -> Result<Response, ProxyError> {
 		let ctx = IncomingRequestContext::new(&parts);
-		let (_span, log, _cel) = mcp::handler::setup_request_log(parts, "delete_session");
-		let session_id = self.id.to_string();
+		let (log, _cel) = mcp::handler::setup_request_log(&ctx);
+		let session_id = (!self.synthetic).then(|| self.id.to_string());
 		log.non_atomic_mutate(|l| {
 			// NOTE: l.method_name keep None to respect the metrics logic: not handle GET, DELETE.
-			l.session_id = Some(session_id);
+			l.session_id = session_id;
 		});
 		Self::handle_error(None, self.relay.send_fanout_deletion(ctx).await, false).await
 	}
@@ -302,7 +391,7 @@ impl Session {
 				let (body, _encoding) =
 					crate::http::compression::decompress_body(resp.into_body(), content_encoding.as_ref())
 						.map_err(ClientError::new)?;
-				let event_stream = SseStream::from_byte_stream(body.into_data_stream()).boxed();
+				let event_stream = SseStream::from_bytes_stream(body.into_data_stream()).boxed();
 				StreamableHttpPostResponse::Sse(event_stream, None)
 			},
 			Some(ct) if ct.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes()) => {
@@ -331,11 +420,11 @@ impl Session {
 	/// get_stream establishes a stream for server-sent messages
 	pub async fn get_stream(&self, parts: Parts) -> Result<Response, ProxyError> {
 		let ctx = IncomingRequestContext::new(&parts);
-		let (_span, log, _cel) = mcp::handler::setup_request_log(parts, "get_stream");
-		let session_id = self.id.to_string();
+		let (log, _cel) = mcp::handler::setup_request_log(&ctx);
+		let session_id = (!self.synthetic).then(|| self.id.to_string());
 		log.non_atomic_mutate(|l| {
 			// NOTE: l.method_name keep None to respect the metrics logic: which do not want to handle GET, DELETE.
-			l.session_id = Some(session_id);
+			l.session_id = session_id;
 		});
 		Self::handle_error(None, self.relay.send_fanout_get(ctx).await, false).await
 	}
@@ -348,21 +437,37 @@ impl Session {
 		match d {
 			Ok(r) => Ok(r),
 			Err(UpstreamError::Http(ClientError::Status(resp))) => {
-				let resp = http::SendDirectResponse::new(*resp)
-					.await
-					.map_err(ProxyError::Body)?;
-				Err(mcp::Error::UpstreamError(Box::new(resp)).into())
+				Err(mcp::Error::UpstreamError(Box::new(http::SyncResponse::new(*resp))).into())
 			},
 			Err(UpstreamError::Proxy(p)) => Err(p),
+			// Preserve backend-auth error classification, and responses from backend policies (such
+			// as an ext_authz deny), through the MCP HTTP transport.
+			Err(UpstreamError::Http(ClientError::Proxy(
+				p @ (ProxyError::InvalidRequest
+				| ProxyError::BackendAuthenticationFailed(_)
+				| ProxyError::JwtAuthenticationFailure(_)
+				| ProxyError::McpAuthenticationFailure(_, _)
+				| ProxyError::DirectResponse { .. }),
+			))) => Err(p),
 			Err(UpstreamError::Authorization {
 				resource_type,
 				resource_name,
 			}) if req_id.is_some() => {
 				Err(mcp::Error::Authorization(req_id.unwrap(), resource_type, resource_name).into())
 			},
-			Err(UpstreamError::McpGuardrails(rej)) if req_id.is_some() => {
-				Err(mcp::Error::McpGuardrails(req_id.unwrap(), rej).into())
-			},
+			Err(UpstreamError::McpGuardrails {
+				rej,
+				was_tool_call,
+				downstream_modern: modern,
+			}) if req_id.is_some() => Err(
+				mcp::Error::McpGuardrails {
+					request_id: req_id.unwrap(),
+					rej,
+					was_tool_call,
+					downstream_modern: modern,
+				}
+				.into(),
+			),
 			Err(UpstreamError::InvalidRequest(message)) if req_id.is_some() && downstream_modern => {
 				Err(mcp::Error::InvalidParams(req_id, message).into())
 			},
@@ -376,17 +481,16 @@ impl Session {
 
 	async fn send_init_single(
 		&self,
-		parts: Parts,
+		ctx: IncomingRequestContext,
 		mut init_request: InitializeRequest,
 		service_name: &str,
 	) -> Result<Response, UpstreamError> {
-		let method = init_request.method.as_str().to_string();
-		let ctx = IncomingRequestContext::new(&parts);
-		let (_, log, _) = mcp::handler::setup_request_log(parts, &method);
-		let session_id = self.id.to_string();
+		let method: Strng = init_request.method.as_str().into();
+		let (log, _) = mcp::handler::setup_request_log(&ctx);
+		let session_id = (!self.synthetic).then(|| self.id.to_string());
 		log.non_atomic_mutate(|l| {
 			l.method_name = Some(method.clone());
-			l.session_id = Some(session_id);
+			l.session_id = session_id;
 		});
 
 		self.strip_unsupported_client_capabilities(&mut init_request.params.capabilities, &ctx);
@@ -403,20 +507,19 @@ impl Session {
 
 	async fn send_initialized_notification_single(
 		&self,
-		parts: Parts,
+		ctx: IncomingRequestContext,
 		service_name: &str,
 	) -> Result<Response, UpstreamError> {
 		let initialized = rmcp::model::InitializedNotification {
 			method: Default::default(),
 			extensions: Default::default(),
 		};
-		let method = initialized.method.as_str().to_string();
-		let ctx = IncomingRequestContext::new(&parts);
-		let (_, log, _) = mcp::handler::setup_request_log(parts, &method);
-		let session_id = self.id.to_string();
+		let method: Strng = initialized.method.as_str().into();
+		let (log, _) = mcp::handler::setup_request_log(&ctx);
+		let session_id = (!self.synthetic).then(|| self.id.to_string());
 		log.non_atomic_mutate(|l| {
 			l.method_name = Some(method.clone());
-			l.session_id = Some(session_id);
+			l.session_id = session_id;
 		});
 
 		self
@@ -427,7 +530,7 @@ impl Session {
 
 	async fn send_internal(
 		&mut self,
-		parts: Parts,
+		mut ctx: IncomingRequestContext,
 		message: ClientJsonRpcMessage,
 	) -> Result<Response, UpstreamError> {
 		// Sending a message entails fanning out the message to each upstream, and then aggregating the responses.
@@ -439,13 +542,12 @@ impl Session {
 		// It's very common to not have any notifications, though.
 		match message {
 			ClientJsonRpcMessage::Request(mut r) => {
-				let method = r.request.method().to_string();
-				let mut ctx = IncomingRequestContext::new(&parts);
-				let (mut span, log, cel) = mcp::handler::setup_request_log(parts, &method);
-				let session_id = self.id.to_string();
+				let method: Strng = r.request.method().into();
+				let (log, cel) = mcp::handler::setup_request_log(&ctx);
+				let session_id = (!self.synthetic).then(|| self.id.to_string());
 				log.non_atomic_mutate(|l| {
 					l.method_name = Some(method.clone());
-					l.session_id = Some(session_id);
+					l.session_id = session_id;
 				});
 				self.strip_unsupported_client_capabilities_from_meta(&mut r.request, &ctx);
 				match &mut r.request {
@@ -465,7 +567,15 @@ impl Session {
 						.await;
 						if let Some(sessions) = self.relay.get_sessions() {
 							let s = http::sessionpersistence::SessionState::MCP(
-								http::sessionpersistence::MCPSessionState::new(sessions),
+								http::sessionpersistence::MCPSessionState::new(
+									sessions,
+									self
+										.relay
+										.backend_id
+										.as_ref()
+										.filter(|_| matches!(self.encoder, http::sessionpersistence::Encoder::Aes(_)))
+										.map(ToString::to_string),
+								),
 							);
 							if let Ok(id) = s.encode(&self.encoder) {
 								self.id = id.into();
@@ -482,7 +592,12 @@ impl Session {
 						.await
 					},
 					ClientRequest::ListToolsRequest(_) => {
-						Box::pin(self.relay.send_fanout(r, ctx, self.relay.merge_tools())).await
+						Box::pin(
+							self
+								.relay
+								.send_list(r, ctx, self.relay.merge_tools(), self.encoder.clone()),
+						)
+						.await
 					},
 					// TODO(keithmattix): should we forward pings or should we do our own independent pings
 					// as heuristic for the connection pool (and handle client pings as a local reply from agentgateway)?
@@ -490,74 +605,73 @@ impl Session {
 						Box::pin(self.relay.send_fanout(r, ctx, self.relay.merge_empty())).await
 					},
 					ClientRequest::SubscriptionsListenRequest(slr) => {
-						// Snapshot the client's filter (URIs still in service+ form) for the ack before the
-						// loop below rewrites them to upstream form for matching forwarded notifications.
+						// Per-target upstream filters are rebuilt from resource_subs, so the request's
+						// URIs stay in the client's service+ form and are never sent upstream as-is.
 						let client_filter = slr.params.notifications.clone();
-						let target_name = if let Some(resource_subscriptions) =
-							&mut slr.params.notifications.resource_subscriptions
+						let mut resource_subs = Vec::new();
+						for uri in slr
+							.params
+							.notifications
+							.resource_subscriptions
+							.as_deref()
+							.unwrap_or_default()
 						{
-							let mut target_name = None;
-							for uri in resource_subscriptions.iter_mut() {
-								let requested_uri = uri.clone();
-								let (service_name, original_uri) = self.relay.parse_resource_uri(&requested_uri)?;
-								if let Some(target_name) = &target_name
-									&& target_name != service_name
-								{
-									return Err(UpstreamError::InvalidRequest(
-										"subscriptions/listen resourceSubscriptions must target one upstream"
-											.to_string(),
-									));
-								}
-								self.authorize_resource_request(
-									service_name,
-									&original_uri,
-									&method,
-									&mut span,
-									&log,
-									&cel,
-								)?;
-								target_name = Some(service_name.to_string());
-								*uri = original_uri;
-							}
-							target_name
-						} else {
-							None
-						};
-						// URIs in this filter were rewritten to upstream form in the loop above; it matches
-						// forwarded ResourceUpdated frames before their URIs are rewritten back to service+ form.
-						let upstream_filter = slr.params.notifications.clone();
-						Box::pin(self.relay.send_subscriptions_listen(
-							r,
-							ctx,
-							client_filter,
-							upstream_filter,
-							target_name,
-						))
-						.await
-					},
-					ClientRequest::ListPromptsRequest(_) => {
-						Box::pin(self.relay.send_fanout(r, ctx, self.relay.merge_prompts())).await
-					},
-					ClientRequest::ListResourcesRequest(_) => {
-						Box::pin(self.relay.send_fanout(r, ctx, self.relay.merge_resources())).await
-					},
-					ClientRequest::ListResourceTemplatesRequest(_) => {
+							let (service_name, upstream_uri) = self.relay.parse_resource_uri(uri)?;
+							self.authorize_resource_request(service_name, &upstream_uri, &method, &log, &cel)?;
+							resource_subs.push(ResourceSubscription {
+								owner: service_name.to_string(),
+								client_uri: uri.clone(),
+								upstream_uri,
+							});
+						}
 						Box::pin(
 							self
 								.relay
-								.send_fanout(r, ctx, self.relay.merge_resource_templates()),
+								.send_subscriptions_listen(r, ctx, client_filter, resource_subs),
 						)
+						.await
+					},
+					ClientRequest::ListPromptsRequest(_) => {
+						Box::pin(
+							self
+								.relay
+								.send_list(r, ctx, self.relay.merge_prompts(), self.encoder.clone()),
+						)
+						.await
+					},
+					ClientRequest::ListResourcesRequest(_) => {
+						Box::pin(self.relay.send_list(
+							r,
+							ctx,
+							self.relay.merge_resources(),
+							self.encoder.clone(),
+						))
+						.await
+					},
+					ClientRequest::ListResourceTemplatesRequest(_) => {
+						Box::pin(self.relay.send_list(
+							r,
+							ctx,
+							self.relay.merge_resource_templates(),
+							self.encoder.clone(),
+						))
 						.await
 					},
 					ClientRequest::CallToolRequest(ctr) => {
 						let name = ctr.params.name.clone();
+						// Propagate the client's `_meta` to the resolve list request so modern
+						// (2026-07-28) upstreams that require the per-request envelope accept it.
+						let resolve_meta = ctr
+							.extensions
+							.get::<RequestMetaObject>()
+							.and_then(non_empty_meta);
 						let (service_name, tool) = Box::pin(self.relay.resolve_resource_name(
 							ResolveKind::Tool,
 							&name,
 							&ctx,
+							resolve_meta,
 						))
 						.await?;
-						span.rename_span(format!("{method} {service_name}"));
 						let call_arguments = ctr.params.arguments.clone();
 						log.non_atomic_mutate(|l| {
 							l.set_tool(service_name.to_string(), tool.to_string());
@@ -567,8 +681,9 @@ impl Session {
 						ctr.params.name = tn.into();
 						Box::pin(self.authorize_with_ctx(
 							&service_name,
-							mcp::guardrails::methods::TOOLS_CALL,
+							&mcp::guardrails::methods::TOOLS_CALL,
 							&mut ctr.params,
+							&mut ctr.extensions,
 							&mut ctx,
 							rbac::ResourceType::Tool(rbac::ResourceId::new(
 								service_name.to_string(),
@@ -587,21 +702,28 @@ impl Session {
 					},
 					ClientRequest::GetPromptRequest(gpr) => {
 						let name = gpr.params.name.clone();
+						// Propagate the client's `_meta` to the resolve list request so modern
+						// (2026-07-28) upstreams that require the per-request envelope accept it.
+						let resolve_meta = gpr
+							.extensions
+							.get::<RequestMetaObject>()
+							.and_then(non_empty_meta);
 						let (service_name, prompt) = Box::pin(self.relay.resolve_resource_name(
 							ResolveKind::Prompt,
 							&name,
 							&ctx,
+							resolve_meta,
 						))
 						.await?;
-						span.rename_span(format!("{method} {service_name}"));
 						log.non_atomic_mutate(|l| {
 							l.set_prompt(service_name.to_string(), prompt.to_string());
 						});
 						gpr.params.name = prompt.to_string();
 						Box::pin(self.authorize_with_ctx(
 							&service_name,
-							mcp::guardrails::methods::PROMPTS_GET,
+							&mcp::guardrails::methods::PROMPTS_GET,
 							&mut gpr.params,
+							&mut gpr.extensions,
 							&mut ctx,
 							rbac::ResourceType::Prompt(rbac::ResourceId::new(
 								service_name.to_string(),
@@ -616,15 +738,15 @@ impl Session {
 					ClientRequest::ReadResourceRequest(rrr) => {
 						let uri = rrr.params.uri.clone();
 						let (service_name, original_uri) = self.relay.parse_resource_uri(&uri)?;
-						span.rename_span(format!("{method} {service_name}"));
 						log.non_atomic_mutate(|l| {
 							l.set_resource(service_name.to_string(), original_uri.to_string());
 						});
 						rrr.params.uri = original_uri.clone();
 						Box::pin(self.authorize_with_ctx(
 							service_name,
-							mcp::guardrails::methods::RESOURCES_READ,
+							&mcp::guardrails::methods::RESOURCES_READ,
 							&mut rrr.params,
+							&mut rrr.extensions,
 							&mut ctx,
 							rbac::ResourceType::Resource(rbac::ResourceId::new(
 								service_name.to_string(),
@@ -639,38 +761,119 @@ impl Session {
 					ClientRequest::SubscribeRequest(sr) => {
 						let uri = sr.params.uri.clone();
 						let (service_name, original_uri) = self.relay.parse_resource_uri(&uri)?;
-						self.authorize_resource_request(
-							service_name,
-							&original_uri,
-							&method,
-							&mut span,
-							&log,
-							&cel,
-						)?;
+						self.authorize_resource_request(service_name, &original_uri, &method, &log, &cel)?;
 						sr.params.uri = original_uri;
 						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 					},
 					ClientRequest::UnsubscribeRequest(ur) => {
 						let uri = ur.params.uri.clone();
 						let (service_name, original_uri) = self.relay.parse_resource_uri(&uri)?;
-						self.authorize_resource_request(
-							service_name,
-							&original_uri,
-							&method,
-							&mut span,
-							&log,
-							&cel,
-						)?;
+						self.authorize_resource_request(service_name, &original_uri, &method, &log, &cel)?;
 						ur.params.uri = original_uri;
 						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 					},
 
-					ClientRequest::ListTasksRequest(_)
-					| ClientRequest::GetTaskRequest(_)
-					| ClientRequest::GetTaskPayloadRequest(_)
-					| ClientRequest::CancelTaskRequest(_) => {
-						// TODO(https://github.com/agentgateway/agentgateway/issues/404)
-						Err(UpstreamError::InvalidMethod(r.request.method().to_string()))
+					ClientRequest::GetTaskRequest(gtr) => {
+						let (service_name, original_id) =
+							mcp::handler::parse_task_id(&self.relay.upstreams, &gtr.params.task_id)?;
+						gtr.params.task_id = original_id.clone();
+						Box::pin(self.authorize_task_request(
+							service_name,
+							&original_id,
+							&method,
+							&mut gtr.params,
+							&mut gtr.extensions,
+							&mut ctx,
+							&log,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
+					},
+					ClientRequest::UpdateTaskRequest(utr) => {
+						let (service_name, original_id) =
+							mcp::handler::parse_task_id(&self.relay.upstreams, &utr.params.task_id)?;
+						utr.params.task_id = original_id.clone();
+						Box::pin(self.authorize_task_request(
+							service_name,
+							&original_id,
+							&method,
+							&mut utr.params,
+							&mut utr.extensions,
+							&mut ctx,
+							&log,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
+					},
+					ClientRequest::CancelTaskRequest(ctr) => {
+						let (service_name, original_id) =
+							mcp::handler::parse_task_id(&self.relay.upstreams, &ctr.params.task_id)?;
+						ctr.params.task_id = original_id.clone();
+						Box::pin(self.authorize_task_request(
+							service_name,
+							&original_id,
+							&method,
+							&mut ctr.params,
+							&mut ctr.extensions,
+							&mut ctx,
+							&log,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
+					},
+					ClientRequest::ListSkillsRequest(_) => {
+						Box::pin(
+							self
+								.relay
+								.send_list(r, ctx, self.relay.merge_skills(), self.encoder.clone()),
+						)
+						.await
+					},
+					ClientRequest::GetSkillRequest(req) => {
+						let client_uri = req.params.uri.clone();
+						let (service_name, uri) = self.relay.parse_resource_uri(&client_uri)?;
+						req.params.uri = uri.clone();
+						log.non_atomic_mutate(|l| {
+							l.set_resource(service_name.to_string(), uri.clone());
+						});
+						Box::pin(self.authorize_with_ctx(
+							service_name,
+							&method,
+							&mut req.params,
+							&mut req.extensions,
+							&mut ctx,
+							rbac::ResourceType::Resource(rbac::ResourceId::new(
+								service_name.to_string(),
+								uri.clone(),
+							)),
+							"resource",
+							&client_uri,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
+					},
+					ClientRequest::ReadResourceDirectoryRequest(req) => {
+						let client_uri = req.params.uri.clone();
+						let (service_name, uri) = self.relay.parse_resource_uri(&client_uri)?;
+						req.params.uri = uri.clone();
+						log.non_atomic_mutate(|l| {
+							l.set_resource(service_name.to_string(), uri.clone());
+						});
+						Box::pin(self.authorize_with_ctx(
+							service_name,
+							&method,
+							&mut req.params,
+							&mut req.extensions,
+							&mut ctx,
+							rbac::ResourceType::Resource(rbac::ResourceId::new(
+								service_name.to_string(),
+								uri.clone(),
+							)),
+							"resource",
+							&client_uri,
+						))
+						.await?;
+						Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 					},
 					ClientRequest::CustomRequest(_) => {
 						let method = r.request.method();
@@ -685,9 +888,20 @@ impl Session {
 					ClientRequest::CompleteRequest(cr) => match &cr.params.r#ref {
 						Reference::Prompt(prompt) => {
 							let name = prompt.name.clone();
-							let (service_name, prompt_name) = Box::pin(
-								self.authorize_prompt_request(&name, &method, &mut span, &log, &cel, &ctx),
-							)
+							// Propagate the client's `_meta` to the resolve list request so modern
+							// (2026-07-28) upstreams that require the per-request envelope accept it.
+							let resolve_meta = cr
+								.extensions
+								.get::<RequestMetaObject>()
+								.and_then(non_empty_meta);
+							let (service_name, prompt_name) = Box::pin(self.authorize_prompt_request(
+								&name,
+								&method,
+								&log,
+								&cel,
+								&ctx,
+								resolve_meta,
+							))
 							.await?;
 							cr.params.r#ref = Reference::for_prompt(prompt_name.to_string());
 							Box::pin(self.relay.send_single(r, ctx, &service_name, None)).await
@@ -695,46 +909,43 @@ impl Session {
 						Reference::Resource(resource) => {
 							let uri = resource.uri.clone();
 							let (service_name, original_uri) = self.relay.parse_resource_uri(&uri)?;
-							self.authorize_resource_request(
-								service_name,
-								&original_uri,
-								&method,
-								&mut span,
-								&log,
-								&cel,
-							)?;
+							self.authorize_resource_request(service_name, &original_uri, &method, &log, &cel)?;
 							cr.params.r#ref = Reference::for_resource(original_uri);
 							Box::pin(self.relay.send_single(r, ctx, service_name, None)).await
 						},
-						_ => Err(UpstreamError::InvalidMethod(method)),
+						_ => Err(UpstreamError::InvalidMethod(method.to_string())),
 					},
+					_ => Err(UpstreamError::InvalidMethod(method.to_string())),
 				}
 			},
-			ClientJsonRpcMessage::Notification(mut r) => {
+			ClientJsonRpcMessage::Notification(r) => {
 				let method = match &r.notification {
 					ClientNotification::CancelledNotification(r) => r.method.as_str(),
 					ClientNotification::ProgressNotification(r) => r.method.as_str(),
 					ClientNotification::InitializedNotification(r) => r.method.as_str(),
 					ClientNotification::RootsListChangedNotification(r) => r.method.as_str(),
-					ClientNotification::TaskStatusNotification(r) => r.method.as_str(),
 					ClientNotification::CustomNotification(r) => r.method.as_str(),
+					_ => "unknown",
 				};
-				let ctx = IncomingRequestContext::new(&parts);
-				let (_span, log, _cel) = mcp::handler::setup_request_log(parts, method);
-				let session_id = self.id.to_string();
+				let (log, _cel) = mcp::handler::setup_request_log(&ctx);
+				let session_id = (!self.synthetic).then(|| self.id.to_string());
 				log.non_atomic_mutate(|l| {
-					l.method_name = Some(method.to_string());
-					l.session_id = Some(session_id);
+					l.method_name = Some(method.into());
+					l.session_id = session_id;
 				});
-				self.strip_unsupported_client_capabilities_from_meta(&mut r.notification, &ctx);
 				// TODO: the notification needs to be fanned out in some cases and sent to a single one in others
 				// however, we don't have a way to map to the correct service yet
 				Box::pin(self.relay.send_notification(r, ctx)).await
 			},
 
-			_ => Err(UpstreamError::InvalidRequest(
-				"unsupported message type".to_string(),
-			)),
+			ClientJsonRpcMessage::Response(_) | ClientJsonRpcMessage::Error(_) => {
+				let (log, _cel) = mcp::handler::setup_request_log(&ctx);
+				let session_id = (!self.synthetic).then(|| self.id.to_string());
+				log.non_atomic_mutate(|l| {
+					l.session_id = session_id;
+				});
+				Box::pin(self.relay.send_client_response(message, ctx)).await
+			},
 		}
 	}
 
@@ -743,24 +954,24 @@ impl Session {
 		capabilities: &mut rmcp::model::ClientCapabilities,
 		ctx: &IncomingRequestContext,
 	) {
-		// TODO implement MCP tasks
-		capabilities.tasks = None;
-		if let Some(extensions) = capabilities.extensions.as_mut() {
-			extensions.remove("io.modelcontextprotocol/tasks");
-			if extensions.is_empty() {
-				capabilities.extensions = None;
-			}
-		}
-
 		if !mcp::handler::ctx_downstream_modern(ctx) {
 			// Legacy clients require reverse JSON-RPC routing for these capabilities.
 			capabilities.roots = None;
 			capabilities.sampling = None;
 			capabilities.elicitation = None;
+			// The tasks extension (SEP-2663) is undefined for legacy protocol versions.
+			if let Some(extensions) = capabilities.extensions.as_mut() {
+				extensions.remove(rmcp::model::TASKS_EXTENSION_ID);
+				if extensions.is_empty() {
+					capabilities.extensions = None;
+				}
+			}
 		}
 	}
 
-	fn strip_unsupported_client_capabilities_from_meta<T: GetMeta>(
+	fn strip_unsupported_client_capabilities_from_meta<
+		T: GetMeta<Metadata = rmcp::model::RequestMetaObject>,
+	>(
 		&self,
 		message: &mut T,
 		ctx: &IncomingRequestContext,
@@ -770,6 +981,19 @@ impl Session {
 		};
 		self.strip_unsupported_client_capabilities(&mut capabilities, ctx);
 		message.get_meta_mut().set_client_capabilities(capabilities);
+	}
+}
+
+/// Return a reference to `meta` if it carries at least one key, or `None` if empty.
+///
+/// Used to avoid propagating an empty `_meta` envelope onto gateway-internal resolve
+/// requests: legacy clients and modern clients with no envelope both yield an empty
+/// `RequestMetaObject`, and forwarding that adds no value.
+fn non_empty_meta(meta: &RequestMetaObject) -> Option<&RequestMetaObject> {
+	if meta.0.0.is_empty() {
+		None
+	} else {
+		Some(meta)
 	}
 }
 
@@ -799,50 +1023,81 @@ impl SessionManager {
 			.get_or_init(|| tokio::spawn(run_idle_reaper(self.sessions.clone())).abort_handle());
 	}
 
-	pub fn get_session(&self, id: &str, builder: RelayInputs) -> Option<Session> {
-		let mut sessions = self.sessions.write().ok()?;
-		let entry = sessions.get_mut(id)?;
+	pub fn get_session(
+		&self,
+		id: &str,
+		builder: RelayInputs,
+		ctx: &IncomingRequestContext,
+	) -> Result<Option<Session>, mcp::Error> {
+		let mut sessions = self.sessions.write().expect("poisoned");
+		let Some(entry) = sessions.get_mut(id) else {
+			return Ok(None);
+		};
+		if entry.backend_id != builder.backend_id
+			|| !entry
+				.session
+				.relay
+				.upstreams
+				.conditions_match(&builder.backend, ctx)
+		{
+			return Ok(None);
+		}
 		entry.last_access = Instant::now();
-		Some(entry.session.clone().with_inputs(builder))
+		entry.session = entry.session.clone().with_inputs(builder, ctx)?;
+		Ok(Some(entry.session.clone()))
 	}
 
 	pub fn get_or_resume_session(
 		&self,
 		id: &str,
 		builder: RelayInputs,
+		ctx: &IncomingRequestContext,
 	) -> Result<Option<Session>, mcp::Error> {
 		if let Some(s) = self.sessions.write().expect("poisoned").get_mut(id) {
+			if s.backend_id != builder.backend_id
+				|| !s
+					.session
+					.relay
+					.upstreams
+					.conditions_match(&builder.backend, ctx)
+			{
+				return Ok(None);
+			}
 			s.last_access = Instant::now();
-			return Ok(Some(s.session.clone().with_inputs(builder)));
+			s.session = s.session.clone().with_inputs(builder, ctx)?;
+			return Ok(Some(s.session.clone()));
 		}
 		let idle_ttl = builder.backend.session_idle_ttl;
+		let backend_id = builder.backend_id.clone();
 		let d = http::sessionpersistence::SessionState::decode(id, &self.encoder)
-			.map_err(|_| mcp::Error::InvalidSessionIdHeader)?;
+			.map_err(|_| mcp::Error::UnknownSession)?;
 		let http::sessionpersistence::SessionState::MCP(state) = d else {
 			return Ok(None);
 		};
-		let relay = builder.build_new_connections()?;
+		if state
+			.backend
+			.as_ref()
+			.is_some_and(|b| *b != backend_id.to_string())
+		{
+			return Ok(None);
+		}
+		let relay = builder.build(ctx, None)?;
 		if let Err(err) = relay.set_sessions(state.sessions) {
 			warn!("failed to resume session: {err}");
 			return Ok(None);
 		}
 
-		let sess = Session {
+		let session = Session {
 			id: id.into(),
 			relay: Arc::new(relay),
 			tx: None,
+			synthetic: false,
 			encoder: self.encoder.clone(),
 		};
-		let mut sm = self.sessions.write().expect("write lock");
-		sm.insert(
-			id.to_string(),
-			SessionEntry {
-				session: sess.clone(),
-				last_access: Instant::now(),
-				idle_ttl,
-			},
-		);
-		Ok(Some(sess))
+		if session.has_connection_teardown() {
+			self.insert_session(backend_id, session.clone(), idle_ttl);
+		}
+		Ok(Some(session))
 	}
 
 	/// create_session establishes an MCP session.
@@ -854,16 +1109,18 @@ impl SessionManager {
 			id: id.clone(),
 			relay: Arc::new(relay),
 			tx: None,
+			synthetic: false,
 			encoder: self.encoder.clone(),
 		}
 	}
 
-	pub fn insert_session(&self, sess: Session, idle_ttl: Duration) {
+	pub fn insert_session(&self, backend_id: ResourceName, sess: Session, idle_ttl: Duration) {
 		let mut sm = self.sessions.write().expect("write lock");
 		sm.insert(
 			sess.id.to_string(),
 			SessionEntry {
 				session: sess,
+				backend_id,
 				last_access: Instant::now(),
 				idle_ttl,
 			},
@@ -880,6 +1137,7 @@ impl SessionManager {
 			id,
 			relay: Arc::new(relay),
 			tx: None,
+			synthetic: true,
 			encoder: self.encoder.clone(),
 		}
 	}
@@ -888,6 +1146,7 @@ impl SessionManager {
 	/// These will have the ability to send messages to them via a channel.
 	pub fn create_legacy_session(
 		&self,
+		backend_id: ResourceName,
 		relay: Relay,
 		idle_ttl: Duration,
 	) -> (Session, Receiver<ServerJsonRpcMessage>) {
@@ -897,6 +1156,7 @@ impl SessionManager {
 			id: id.clone(),
 			relay: Arc::new(relay),
 			tx: Some(tx),
+			synthetic: false,
 			encoder: self.encoder.clone(),
 		};
 		let mut sm = self.sessions.write().expect("write lock");
@@ -904,6 +1164,7 @@ impl SessionManager {
 			id.to_string(),
 			SessionEntry {
 				session: sess.clone(),
+				backend_id,
 				last_access: Instant::now(),
 				idle_ttl,
 			},
@@ -911,13 +1172,21 @@ impl SessionManager {
 		(sess, rx)
 	}
 
-	pub async fn delete_session(&self, id: &str, parts: Parts) -> Option<Response> {
-		let sess = {
-			let mut sm = self.sessions.write().expect("write lock");
-			sm.remove(id)?.session
+	/// Deletion is best effort: upstream failures are not reported to the client, and a target
+	/// that fails to close keeps its upstream session until that target's own idle timeout.
+	pub async fn delete_session(
+		&self,
+		id: &str,
+		builder: RelayInputs,
+		parts: Parts,
+	) -> Result<Option<Response>, mcp::Error> {
+		let ctx = IncomingRequestContext::new(&parts);
+		// Resume so a replica that never saw the session still closes its upstream sessions.
+		let Some(sess) = self.get_or_resume_session(id, builder, &ctx)? else {
+			return Ok(None);
 		};
-		// Swallow the error
-		sess.delete_session(parts).await.ok()
+		self.sessions.write().expect("write lock").remove(id);
+		Ok(sess.delete_session(parts).await.ok())
 	}
 }
 
@@ -982,7 +1251,7 @@ pub(crate) fn sse_stream_response(
 	use futures::StreamExt;
 	let stream = SseBody::new(stream.map(|message| {
 		let data = serde_json::to_string(&message.message).expect("valid message");
-		let mut sse = Sse::default().data(data);
+		let mut sse = Sse::default().event("message").data(data);
 		sse.id = message.event_id;
 		Result::<Sse, Infallible>::Ok(sse)
 	}));
@@ -1030,8 +1299,8 @@ impl sse_stream::Timer for TokioSseTimer {
 	}
 }
 
-fn get_client_info() -> ClientInfo {
-	let mut client_info = ClientInfo::default();
+fn get_client_info() -> ClientConfig {
+	let mut client_info = ClientConfig::default();
 	client_info.protocol_version = ProtocolVersion::V_2025_11_25;
 	client_info.capabilities = rmcp::model::ClientCapabilities::default();
 	client_info.client_info =

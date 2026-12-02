@@ -8,8 +8,8 @@ type Authorization struct {
 	// * `Require`: every require rule must match for the request to be allowed.
 	// * `Deny`: any matching deny rule denies the request.
 	//
-	// A CEL expression that fails to evaluate does not match. Prefer `Require`
-	// for deny-by-default behavior.
+	// `Deny` is not recommended because expression failures fail to deny; prefer
+	// `Allow` or `Require`. If used, design expressions defensively against evaluation errors.
 	//
 	// If at least one `Allow` rule is configured, requests are denied unless at
 	// least one allow rule matches.
@@ -19,7 +19,6 @@ type Authorization struct {
 	// The effect of this rule when it matches.
 	// If unspecified, defaults to `Allow`.
 	// `Require` rules are cumulative: all require rules must match.
-	// +kubebuilder:default=Allow
 	// +optional
 	Action AuthorizationPolicyAction `json:"action,omitempty"`
 }
@@ -32,7 +31,9 @@ type CELExpression string
 
 // Defines CEL expressions for a single authorization rule.
 type AuthorizationPolicy struct {
-	// CEL expressions that must all evaluate to true for the rule to match.
+	// CEL expressions, each evaluated independently with this rule's
+	// `action`. For `Allow` and `Deny`, any single matching expression
+	// applies the action; for `Require`, every expression must match.
 	//
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256

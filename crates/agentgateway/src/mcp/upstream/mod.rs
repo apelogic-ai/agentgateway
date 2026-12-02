@@ -11,8 +11,13 @@ use agent_core::prelude::AssertSize;
 pub(crate) use client::McpHttpClient;
 use itertools::Itertools;
 pub use openapi::ParseError as OpenAPIParseError;
+pub(crate) use openapi::{
+	OpenAPITools, get_server_prefix as openapi_server_prefix, parse_openapi_schema,
+};
+use opentelemetry::KeyValue;
 use rmcp::model::{
-	ClientNotification, ClientRequest, ExtensionCapabilities, GetMeta, JsonObject, JsonRpcRequest,
+	ClientJsonRpcMessage, ClientNotification, ClientRequest, ConstString, ExtensionCapabilities,
+	GetMeta, JsonObject, JsonRpcRequest,
 };
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::common::http_header::HEADER_SESSION_ID;
@@ -23,51 +28,65 @@ use crate::mcp::mergestream::Messages;
 use crate::mcp::router::{McpBackendGroup, McpTarget};
 use crate::mcp::streamablehttp::StreamableHttpPostResponse;
 use crate::mcp::{FailureMode, mergestream, upstream};
-use crate::proxy::ProxyError;
 use crate::proxy::httpproxy::PolicyClient;
-use crate::types::agent::{McpPrefixMode, McpTargetSpec};
+use crate::proxy::{ProxyError, ProxyResponseReason};
+use crate::telemetry::log::{SpanWriteOnDrop, SpanWriter};
+use crate::telemetry::metrics::{OutboundCallKind, OutboundCallLabels, OutboundCallSubtype};
+use crate::types::agent::{McpPrefixMode, McpServerOverrides, McpTargetSpec};
 use crate::*;
+
+// Fanout boxes one of these per target; separate limits keep one transport from masking
+// another. A larger future usually means some value is now held across an await.
+const STDIO_SEND_MESSAGE_FUTURE_SIZE: usize = 6 * 1024;
+const SSE_SEND_MESSAGE_FUTURE_SIZE: usize = 6 * 1024;
+const STREAMABLE_SEND_REQUEST_FUTURE_SIZE: usize = 6 * 1024;
+const OPENAPI_SEND_MESSAGE_FUTURE_SIZE: usize = 6 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct IncomingRequestContext {
-	method: ::http::Method,
-	uri: ::http::Uri,
-	headers: http::HeaderMap,
-	ext: ::http::Extensions,
+	/// Incoming HTTP body exposed as CEL request.body and request.bodyPrefix after
+	/// parsing. Kept separate from the MCP message, which may be rewritten for upstreams.
+	/// None means this context was created from headers alone (e.g. session cleanup).
+	pub(super) request: ::http::Request<Option<bytes::Bytes>>,
 	authority: Option<::http::uri::Authority>,
 }
 
 impl IncomingRequestContext {
 	#[cfg(test)]
 	pub fn empty() -> Self {
-		Self {
-			method: ::http::Method::GET,
-			uri: ::http::Uri::from_static("/"),
-			headers: http::HeaderMap::new(),
-			ext: ::http::Extensions::new(),
-			authority: None,
-		}
+		Self::new(&::http::Request::new(()).into_parts().0)
 	}
 	pub fn new(parts: &::http::request::Parts) -> Self {
 		Self {
-			method: parts.method.clone(),
-			uri: parts.uri.clone(),
-			headers: parts.headers.clone(),
-			ext: parts.extensions.clone(),
+			request: ::http::Request::from_parts(parts.clone(), None),
 			authority: parts.uri.authority().cloned(),
 		}
 	}
 	pub fn headers_mut(&mut self) -> &mut http::HeaderMap {
-		&mut self.headers
+		self.request.headers_mut()
+	}
+	pub fn with_mcp_target(mut self, target_name: &str) -> Self {
+		let mut mcp = self
+			.extensions()
+			.get::<crate::mcp::MCPInfo>()
+			.cloned()
+			.unwrap_or_default();
+		mcp.target = Some(crate::mcp::MCPTarget {
+			name: target_name.to_string(),
+		});
+		self.extensions_mut().insert(mcp);
+		self
 	}
 	pub fn extensions(&self) -> &::http::Extensions {
-		&self.ext
+		self.request.extensions()
 	}
 	pub fn extensions_mut(&mut self) -> &mut ::http::Extensions {
-		&mut self.ext
+		self.request.extensions_mut()
 	}
 	pub fn apply(&self, req: &mut http::Request) -> anyhow::Result<()> {
-		req.extensions_mut().extend(self.ext.clone());
+		req
+			.extensions_mut()
+			.extend(self.request.extensions().clone());
 		let explicit_auto_hostname = req
 			.extensions()
 			.get::<crate::http::filters::AutoHostname>()
@@ -83,7 +102,7 @@ impl IncomingRequestContext {
 				auto.target = Some(authority);
 			}
 		}
-		for (k, v) in &self.headers {
+		for (k, v) in self.request.headers() {
 			// Remove headers we do not want to propagate to the backend
 			if k == http::header::CONTENT_ENCODING
 				|| k == http::header::CONTENT_LENGTH
@@ -105,25 +124,52 @@ impl IncomingRequestContext {
 	}
 	// SEP-414: copy W3C trace context into the message's `_meta` (un-prefixed keys, per spec).
 	// The only trace carrier for stdio upstreams, which have no request headers.
-	fn stamp_trace_context<T: GetMeta>(&self, msg: &mut T) {
+	fn stamp_trace_context(&self, meta: &mut rmcp::model::MetaObject) {
 		for key in ["traceparent", "tracestate", "baggage"] {
-			let Some(value) = self.headers.get(key).and_then(|v| v.to_str().ok()) else {
+			let Some(value) = self
+				.request
+				.headers()
+				.get(key)
+				.and_then(|v| v.to_str().ok())
+			else {
 				continue;
 			};
-			msg.get_meta_mut().0.insert(
+			meta.0.insert(
 				key.to_string(),
 				serde_json::Value::String(value.to_string()),
 			);
 		}
 	}
-	// Empty-bodied Request mirroring the incoming headers/extensions, for CEL input.
-	pub fn as_request(&self) -> crate::http::Request {
-		let mut req = ::http::Request::new(crate::http::Body::empty());
-		*req.method_mut() = self.method.clone();
-		*req.uri_mut() = self.uri.clone();
-		*req.headers_mut() = self.headers.clone();
-		*req.extensions_mut() = self.ext.clone();
-		req
+	fn start_mcp_outbound_span(
+		&mut self,
+		name: String,
+		target_name: &str,
+		method: Option<&str>,
+		tool_name: Option<&str>,
+	) -> Option<SpanWriteOnDrop> {
+		let mut span = self.extensions().get::<SpanWriter>().and_then(|writer| {
+			writer.is_enabled().then(|| {
+				writer.start_outbound(OutboundCallLabels {
+					kind: OutboundCallKind::Primary,
+					subtype: OutboundCallSubtype::Mcp,
+				})
+			})
+		})?;
+		span.rename_span(name);
+		span.add_attribute(KeyValue::new("mcp.target", target_name.to_string()));
+		if let Some(method) = method {
+			span.add_attribute(KeyValue::new("mcp.method.name", method.to_owned()));
+		}
+		if let Some(tool_name) = tool_name {
+			span.add_attribute(KeyValue::new("gen_ai.tool.name", tool_name.to_owned()));
+		}
+		span.inject_headers(self.headers_mut());
+		self.extensions_mut().insert(span.span_writer());
+		Some(span)
+	}
+	/// Borrow the detached HTTP policy inputs, including the original body snapshot.
+	pub fn executor(&self) -> crate::cel::Executor<'_> {
+		crate::cel::Executor::new_buffered_request(&self.request)
 	}
 }
 
@@ -134,8 +180,12 @@ pub enum UpstreamError {
 		resource_type: String,
 		resource_name: String,
 	},
-	#[error("mcpGuardrails rejected: {}", .0.message)]
-	McpGuardrails(rmcp::ErrorData),
+	#[error("mcpGuardrails rejected: {}", .rej.message)]
+	McpGuardrails {
+		rej: rmcp::ErrorData,
+		was_tool_call: bool,
+		downstream_modern: bool,
+	},
 	#[error("invalid request: {0}")]
 	InvalidRequest(String),
 	/// A server-side availability/capability gap. Distinct from `InvalidRequest`,
@@ -162,6 +212,17 @@ pub enum UpstreamError {
 	Recv,
 }
 
+impl UpstreamError {
+	pub(super) fn is_client_bearer_token_rejection(&self) -> bool {
+		match self {
+			Self::Proxy(err) | Self::Http(mcp::ClientError::Proxy(err)) => {
+				err.is_client_bearer_token_rejection()
+			},
+			_ => false,
+		}
+	}
+}
+
 // UpstreamTarget defines a source for MCP information.
 #[derive(Debug)]
 pub(crate) enum Upstream {
@@ -172,6 +233,16 @@ pub(crate) enum Upstream {
 }
 
 impl Upstream {
+	/// Takes over `prev`'s connection state: upstream session, pinned endpoint, and open stream.
+	fn adopt(&mut self, prev: &Upstream) {
+		match (self, prev) {
+			(Upstream::McpStreamable(c), Upstream::McpStreamable(p)) => c.adopt(p),
+			(Upstream::McpSSE(c), Upstream::McpSSE(p)) => c.adopt(p),
+			(Upstream::OpenAPI(c), Upstream::OpenAPI(p)) => c.adopt(p),
+			_ => {},
+		}
+	}
+
 	pub fn get_session_state(&self) -> Option<http::sessionpersistence::MCPSession> {
 		match self {
 			Upstream::McpStreamable(c) => Some(c.get_session_state()),
@@ -190,104 +261,263 @@ impl Upstream {
 		}
 	}
 
-	pub(crate) async fn delete(&self, ctx: &IncomingRequestContext) -> Result<(), UpstreamError> {
-		match &self {
-			Upstream::McpStdio(c) => {
-				c.stop().await?;
-			},
-			Upstream::McpStreamable(c) => {
-				if c.has_session_id() {
-					c.send_delete(ctx).await?;
-				}
-			},
-			Upstream::McpSSE(c) => {
-				c.stop().await?;
-			},
-			Upstream::OpenAPI(_) => {
-				// No need to do anything here
-			},
+	pub(crate) async fn delete(
+		&self,
+		target_name: &str,
+		ctx: &IncomingRequestContext,
+	) -> Result<(), UpstreamError> {
+		if matches!(self, Upstream::OpenAPI(_))
+			|| matches!(self, Upstream::McpStreamable(c) if !c.has_session_id())
+		{
+			return Ok(());
 		}
-		Ok(())
+		let mut ctx = ctx.clone().with_mcp_target(target_name);
+		let mut span =
+			ctx.start_mcp_outbound_span(format!("DELETE {target_name}"), target_name, None, None);
+		let result: Result<(), UpstreamError> = async {
+			match &self {
+				Upstream::McpStdio(c) => {
+					c.stop().await?;
+				},
+				Upstream::McpStreamable(c) => {
+					if c.has_session_id() {
+						c.send_delete(&ctx).await?;
+					}
+				},
+				Upstream::McpSSE(c) => {
+					c.stop().await?;
+				},
+				Upstream::OpenAPI(_) => {
+					// No need to do anything here
+				},
+			}
+			Ok(())
+		}
+		.await;
+		if let (Some(span), Err(error)) = (span.as_mut(), &result) {
+			span.set_error(ProxyResponseReason::MCP.to_string(), error.to_string());
+		}
+		result
 	}
 	pub(crate) async fn get_event_stream(
 		&self,
+		target_name: &str,
 		ctx: &IncomingRequestContext,
 	) -> Result<mergestream::Messages, UpstreamError> {
-		match &self {
-			Upstream::McpStdio(c) => Ok(c.get_event_stream().await?),
-			Upstream::McpSSE(c) => c.connect_to_event_stream(ctx).await,
-			Upstream::McpStreamable(c) => c
-				.get_event_stream(ctx)
-				.await?
-				.try_into()
-				.map_err(Into::into),
-			Upstream::OpenAPI(_m) => Ok(Messages::pending()),
+		if matches!(self, Upstream::McpStdio(_) | Upstream::OpenAPI(_)) {
+			return match self {
+				Upstream::McpStdio(c) => Ok(c.get_event_stream().await?),
+				Upstream::OpenAPI(_) => Ok(Messages::pending()),
+				_ => unreachable!(),
+			};
 		}
+		let mut ctx = ctx.clone().with_mcp_target(target_name);
+		let mut span =
+			ctx.start_mcp_outbound_span(format!("GET {target_name}"), target_name, None, None);
+		let result: Result<Messages, UpstreamError> = async {
+			match &self {
+				Upstream::McpStdio(c) => Ok(c.get_event_stream().await?),
+				Upstream::McpSSE(c) => c.connect_to_event_stream(&ctx).await,
+				Upstream::McpStreamable(c) => c
+					.get_event_stream(&ctx)
+					.await?
+					.try_into()
+					.map_err(Into::into),
+				Upstream::OpenAPI(_m) => Ok(Messages::pending()),
+			}
+		}
+		.await;
+		if let (Some(span), Err(error)) = (span.as_mut(), &result) {
+			span.set_error(ProxyResponseReason::MCP.to_string(), error.to_string());
+		}
+		result
 	}
 	pub(crate) async fn generic_stream(
 		&self,
+		target_name: &str,
 		mut request: JsonRpcRequest<ClientRequest>,
 		ctx: &IncomingRequestContext,
 	) -> Result<mergestream::Messages, UpstreamError> {
-		// stdio/SSE route server-initiated notifications through `get_event_stream`,
-		// which `subscriptions/listen` never merges. Reject them before sending
-		// an ack over a silent stream. OpenAPI has no notifications to lose.
-		if matches!(&self, Upstream::McpStdio(_) | Upstream::McpSSE(_))
-			&& matches!(
-				&request.request,
-				ClientRequest::SubscriptionsListenRequest(_)
-			) {
-			return Err(UpstreamError::Unavailable(
-				"subscriptions/listen is not supported for stdio/SSE upstreams".to_string(),
-			));
-		}
-		ctx.stamp_trace_context(&mut request.request);
-		match &self {
-			Upstream::McpStdio(c) => Ok(mergestream::Messages::from(
-				Box::pin(c.send_message(request, ctx).assert_size::<{ 6 * 1024 }>()).await?,
-			)),
-			Upstream::McpSSE(c) => Ok(mergestream::Messages::from(
-				Box::pin(c.send_message(request, ctx).assert_size::<{ 6 * 1024 }>()).await?,
-			)),
-			Upstream::McpStreamable(c) => {
-				let is_init = matches!(&request.request, &ClientRequest::InitializeRequest(_));
-				let res = Box::pin(c.send_request(request, ctx).assert_size::<{ 6 * 1024 }>()).await?;
-				if is_init {
-					let sid = match &res {
-						StreamableHttpPostResponse::Accepted => None,
-						StreamableHttpPostResponse::Json(_, sid) => sid.as_ref(),
-						StreamableHttpPostResponse::Sse(_, sid) => sid.as_ref(),
-					};
-					c.set_session_id(sid.map(|s| s.as_str()), None);
-				}
-				res.try_into().map_err(Into::into)
+		let method = request.request.method().to_string();
+		let (operation_target, tool_name) = match &request.request {
+			ClientRequest::CallToolRequest(request) => {
+				let name = request.params.name.as_ref();
+				(Some(name), Some(name))
 			},
-			Upstream::OpenAPI(c) => {
-				Ok(Box::pin(c.send_message(request, ctx).assert_size::<{ 6 * 1024 }>()).await?)
+			ClientRequest::GetPromptRequest(request) => (Some(request.params.name.as_str()), None),
+			ClientRequest::CompleteRequest(request) => match &request.params.r#ref {
+				rmcp::model::Reference::Prompt(prompt) => (Some(prompt.name.as_str()), None),
+				_ => (None, None),
 			},
+			_ => (None, None),
+		};
+		let mut ctx = ctx.clone().with_mcp_target(target_name);
+		let mut span = ctx.start_mcp_outbound_span(
+			match operation_target {
+				Some(operation_target) => format!("{method} {target_name}_{operation_target}"),
+				None => format!("{method} {target_name}"),
+			},
+			target_name,
+			Some(&method),
+			tool_name,
+		);
+
+		let result = async {
+			// stdio/SSE route server-initiated notifications through `get_event_stream`,
+			// which `subscriptions/listen` never merges. Reject them before sending
+			// an ack over a silent stream. OpenAPI has no notifications to lose.
+			if matches!(&self, Upstream::McpStdio(_) | Upstream::McpSSE(_))
+				&& matches!(
+					&request.request,
+					ClientRequest::SubscriptionsListenRequest(_)
+				) {
+				return Err(UpstreamError::Unavailable(
+					"subscriptions/listen is not supported for stdio/SSE upstreams".to_string(),
+				));
+			}
+			ctx.stamp_trace_context(&mut request.request.get_meta_mut().0);
+			match &self {
+				Upstream::McpStdio(c) => {
+					// Match the HTTP upstreams: honor the backend request timeout, defaulting to 10s.
+					let timeout = ctx
+						.extensions()
+						.get::<http::filters::BackendRequestTimeout>()
+						.map_or(Duration::from_secs(10), |t| t.0);
+					let call = Box::pin(
+						c.send_message(request, &ctx)
+							.assert_size::<{ STDIO_SEND_MESSAGE_FUTURE_SIZE }>(),
+					);
+					let response = tokio::time::timeout(timeout, call)
+						.await
+						.map_err(|_| ProxyError::UpstreamCallTimeout)??;
+					Ok(mergestream::Messages::from(response))
+				},
+				Upstream::McpSSE(c) => Ok(mergestream::Messages::from(
+					Box::pin(
+						c.send_message(request, &ctx)
+							.assert_size::<{ SSE_SEND_MESSAGE_FUTURE_SIZE }>(),
+					)
+					.await?,
+				)),
+				Upstream::McpStreamable(c) => {
+					let is_init = matches!(&request.request, &ClientRequest::InitializeRequest(_));
+					let res = Box::pin(
+						c.send_request(request, &ctx)
+							.assert_size::<{ STREAMABLE_SEND_REQUEST_FUTURE_SIZE }>(),
+					)
+					.await?;
+					if is_init {
+						let sid = match &res {
+							StreamableHttpPostResponse::Accepted => None,
+							StreamableHttpPostResponse::Json(_, sid) => sid.as_ref(),
+							StreamableHttpPostResponse::Sse(_, sid) => sid.as_ref(),
+						};
+						c.set_session_id(sid.map(|s| s.as_str()), None);
+					}
+					res.try_into().map_err(Into::into)
+				},
+				Upstream::OpenAPI(c) => Ok(
+					Box::pin(
+						c.send_message(request, &ctx)
+							.assert_size::<{ OPENAPI_SEND_MESSAGE_FUTURE_SIZE }>(),
+					)
+					.await?,
+				),
+			}
 		}
+		.await;
+		if let (Some(span), Err(error)) = (span.as_mut(), &result) {
+			span.set_error(ProxyResponseReason::MCP.to_string(), error.to_string());
+		}
+		result
 	}
 
 	pub(crate) async fn generic_notification(
 		&self,
+		target_name: &str,
 		mut request: ClientNotification,
 		ctx: &IncomingRequestContext,
 	) -> Result<(), UpstreamError> {
-		ctx.stamp_trace_context(&mut request);
-		match &self {
-			Upstream::McpStdio(c) => {
-				c.send_notification(request, ctx).await?;
-			},
-			Upstream::McpSSE(c) => {
-				c.send_notification(request, ctx).await?;
-			},
-			Upstream::McpStreamable(c) => {
-				c.send_notification(request, ctx).await?;
-			},
-			Upstream::OpenAPI(_) => {},
+		if matches!(self, Upstream::OpenAPI(_)) {
+			return Ok(());
 		}
-		Ok(())
+		let method = match &request {
+			ClientNotification::CancelledNotification(r) => r.method.as_str(),
+			ClientNotification::ProgressNotification(r) => r.method.as_str(),
+			ClientNotification::InitializedNotification(r) => r.method.as_str(),
+			ClientNotification::RootsListChangedNotification(r) => r.method.as_str(),
+			ClientNotification::CustomNotification(r) => r.method.as_str(),
+			_ => "unknown",
+		};
+		let mut ctx = ctx.clone().with_mcp_target(target_name);
+		let mut span = ctx.start_mcp_outbound_span(
+			format!("{method} {target_name}"),
+			target_name,
+			Some(method),
+			None,
+		);
+		ctx.stamp_trace_context(&mut request.get_meta_mut().0);
+		let result: Result<(), UpstreamError> = async {
+			match &self {
+				Upstream::McpStdio(c) => c.send_notification(request, &ctx).await?,
+				Upstream::McpSSE(c) => c.send_notification(request, &ctx).await?,
+				Upstream::McpStreamable(c) => {
+					c.send_notification(request, &ctx).await?;
+				},
+				Upstream::OpenAPI(_) => {},
+			}
+			Ok(())
+		}
+		.await;
+		if let (Some(span), Err(error)) = (span.as_mut(), &result) {
+			span.set_error(ProxyResponseReason::MCP.to_string(), error.to_string());
+		}
+		result
 	}
+
+	pub(crate) async fn generic_client_message(
+		&self,
+		target_name: &str,
+		message: ClientJsonRpcMessage,
+		ctx: &IncomingRequestContext,
+	) -> Result<(), UpstreamError> {
+		if matches!(self, Upstream::OpenAPI(_)) {
+			return Err(UpstreamError::InvalidRequest(
+				"openapi upstream does not support server-to-client routing".into(),
+			));
+		}
+		let mut ctx = ctx.clone().with_mcp_target(target_name);
+		let mut span =
+			ctx.start_mcp_outbound_span(format!("response {target_name}"), target_name, None, None);
+		let result: Result<(), UpstreamError> = async {
+			match &self {
+				Upstream::McpStdio(c) => c.send_client_message(message, &ctx).await,
+				Upstream::McpSSE(c) => c.send_client_message(message, &ctx).await,
+				Upstream::McpStreamable(c) => {
+					c.send_client_message(message, &ctx).await?;
+					Ok(())
+				},
+				Upstream::OpenAPI(_) => Err(UpstreamError::InvalidRequest(
+					"openapi upstream does not support server-to-client routing".into(),
+				)),
+			}
+		}
+		.await;
+		if let (Some(span), Err(error)) = (span.as_mut(), &result) {
+			span.set_error(ProxyResponseReason::MCP.to_string(), error.to_string());
+		}
+		result
+	}
+}
+
+fn target_condition_passes(target: &McpTarget, ctx: &IncomingRequestContext) -> bool {
+	target.condition.as_ref().is_none_or(|condition| {
+		ctx
+			.clone()
+			.with_mcp_target(&target.name)
+			.executor()
+			.eval_bool(condition)
+	})
 }
 
 #[derive(Debug)]
@@ -298,14 +528,16 @@ pub(crate) struct UpstreamGroup {
 
 	// per-target set of capabilities; we record the capabilities from a legacy
 	// target's initialize response so a modern client can see them in discover.
-	extensions: RwLock<HashMap<Strng, ExtensionCapabilities>>,
+	extensions: Arc<RwLock<HashMap<Strng, ExtensionCapabilities>>>,
 
 	// If we have one target and prefixMode is not Always, names and URIs pass
 	// through unchanged and all calls route to this target.
 	pub default_target_name: Option<String>,
 	pub prefix_mode: McpPrefixMode,
 	pub is_multiplexing: bool,
+	all_targets_conditioned_out: bool,
 	pub failure_mode: FailureMode,
+	pub sse_keep_alive: Option<Duration>,
 }
 
 impl UpstreamGroup {
@@ -313,22 +545,46 @@ impl UpstreamGroup {
 		self.by_name.len()
 	}
 
-	pub(crate) fn new(client: PolicyClient, backend: McpBackendGroup) -> Result<Self, mcp::Error> {
+	pub fn all_targets_conditioned_out(&self) -> bool {
+		self.all_targets_conditioned_out
+	}
+
+	/// Builds the group from the request's backend and policies. With `prev`, the session's
+	/// existing group, each target continues that group's upstream connection.
+	pub(crate) fn new_for_request(
+		client: PolicyClient,
+		mut backend: McpBackendGroup,
+		ctx: &IncomingRequestContext,
+		prev: Option<&UpstreamGroup>,
+	) -> Result<Self, mcp::Error> {
+		let client = PolicyClient::new(client.inputs.clone());
 		let is_multiplexing = backend.targets.len() != 1;
 		let default_target_name = (!is_multiplexing && backend.prefix_mode != McpPrefixMode::Always)
 			.then(|| backend.targets[0].name.to_string());
+		let configured_targets = backend.targets.len();
+		let all_targets_conditioned_out = configured_targets > 0 && {
+			backend
+				.targets
+				.retain(|target| target_condition_passes(target, ctx));
+			backend.targets.is_empty()
+		};
 		let mut s = Self {
 			failure_mode: backend.failure_mode,
 			prefix_mode: backend.prefix_mode,
+			sse_keep_alive: backend.sse_keep_alive,
 			backend,
 			client,
 			by_name: IndexMap::new(),
-			extensions: RwLock::new(HashMap::new()),
+			extensions: prev.map(|p| p.extensions.clone()).unwrap_or_default(),
 			default_target_name,
 			is_multiplexing,
+			all_targets_conditioned_out,
 		};
-		s.setup_connections()?;
+		s.setup_connections(prev)?;
 		if s.by_name.is_empty() {
+			if all_targets_conditioned_out {
+				return Ok(s);
+			}
 			if s.backend.targets.is_empty() && s.failure_mode == FailureMode::FailOpen {
 				warn!(
 					"MCP backend configured with zero targets and failure_mode=failOpen; allowing startup to avoid downstream retry loops"
@@ -340,12 +596,46 @@ impl UpstreamGroup {
 		Ok(s)
 	}
 
-	pub(crate) fn setup_connections(&mut self) -> Result<(), mcp::Error> {
+	/// Whether the session's target set still matches the target conditions evaluated against
+	/// this request. Only conditioned targets are compared, so unrelated config changes do not
+	/// invalidate existing sessions.
+	pub(crate) fn conditions_match(
+		&self,
+		backend: &McpBackendGroup,
+		ctx: &IncomingRequestContext,
+	) -> bool {
+		backend
+			.targets
+			.iter()
+			.filter(|target| target.condition.is_some())
+			.all(|target| {
+				let in_session = self.backend.targets.iter().any(|t| t.name == target.name);
+				in_session == target_condition_passes(target, ctx)
+			})
+	}
+
+	fn setup_connections(&mut self, prev: Option<&UpstreamGroup>) -> Result<(), mcp::Error> {
 		for tgt in &self.backend.targets {
 			debug!("initializing target: {}", tgt.name);
-			match self.setup_upstream(tgt.as_ref()) {
+			let prev = prev.and_then(|p| p.by_name.get(&tgt.name));
+			let transport = match prev {
+				// A stdio process is the connection itself.
+				Some(p)
+					if matches!(p.as_ref(), Upstream::McpStdio(_))
+						&& matches!(tgt.spec, McpTargetSpec::Stdio { .. }) =>
+				{
+					Ok(p.clone())
+				},
+				_ => self.setup_upstream(tgt.as_ref()).map(|mut transport| {
+					if let Some(p) = prev {
+						transport.adopt(p);
+					}
+					Arc::new(transport)
+				}),
+			};
+			match transport {
 				Ok(transport) => {
-					self.by_name.insert(tgt.name.clone(), Arc::new(transport));
+					self.by_name.insert(tgt.name.clone(), transport);
 				},
 				Err(e) => {
 					if self.failure_mode == FailureMode::FailOpen {
@@ -380,6 +670,10 @@ impl UpstreamGroup {
 
 	pub(crate) fn stateful(&self) -> bool {
 		self.backend.stateful
+	}
+
+	pub(crate) fn server_overrides(&self) -> Option<McpServerOverrides> {
+		self.backend.server.clone()
 	}
 
 	/// True when some target's `delete` does teardown work even without an upstream
@@ -497,9 +791,6 @@ impl UpstreamGroup {
 				// Renamed for clarity
 				debug!("starting OpenAPI transport for target: {}", target.name);
 
-				let tools = openapi::parse_openapi_schema(&open.schema).map_err(mcp::Error::OpenAPI)?;
-				let prefix = openapi::get_server_prefix(&open.schema).map_err(mcp::Error::OpenAPI)?;
-
 				let http_client = McpHttpClient::new(
 					self.client.clone(),
 					target
@@ -512,8 +803,8 @@ impl UpstreamGroup {
 				);
 				upstream::Upstream::OpenAPI(Box::new(openapi::Handler::new(
 					http_client,
-					tools,  // From parse_openapi_schema
-					prefix, // From get_server_prefix
+					open.tools.clone(),
+					open.prefix.clone(),
 				)))
 			},
 		};
@@ -535,6 +826,16 @@ fn merge_extension_capabilities<'a>(
 		.map(|(k, advertisers)| {
 			let settings = if advertisers.iter().map(|(_, v)| v).all_equal() {
 				advertisers[0].1.clone()
+			} else if k == rmcp::model::SKILLS_EXTENSION_ID {
+				// Directory requests route by URI, so one target can provide this feature.
+				let mut settings = JsonObject::default();
+				if advertisers
+					.iter()
+					.any(|(_, v)| v.get("directoryRead").and_then(serde_json::Value::as_bool) == Some(true))
+				{
+					settings.insert("directoryRead".to_string(), true.into());
+				}
+				settings
 			} else {
 				warn!(
 					extension = %k,
@@ -695,7 +996,7 @@ mod tests {
 			("authorization", "Bearer token"),
 		]);
 		let mut req = ping_request();
-		ctx.stamp_trace_context(&mut req);
+		ctx.stamp_trace_context(&mut req.get_meta_mut().0);
 
 		let meta = &req.get_meta().0;
 		// SEP-414: un-prefixed keys, verbatim W3C values, matching the forwarded headers.
@@ -710,7 +1011,7 @@ mod tests {
 	fn stamp_trace_context_noop_without_trace_headers() {
 		let ctx = ctx_with_headers(&[("authorization", "Bearer token")]);
 		let mut req = ping_request();
-		ctx.stamp_trace_context(&mut req);
+		ctx.stamp_trace_context(&mut req.get_meta_mut().0);
 		assert!(req.get_meta().0.get("traceparent").is_none());
 	}
 }

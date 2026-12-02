@@ -1,13 +1,11 @@
 // Inspired by https://github.com/cdriehuys/axum-jwks/blob/main/axum-jwks/src/jwks.rs (MIT license)
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::str::FromStr;
-use std::time::Duration;
 
 use ::cel::types::dynamic::DynamicType;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde_json::{Map, Value};
 
 use crate::http::Request;
@@ -18,7 +16,7 @@ use crate::*;
 
 #[cfg(test)]
 #[path = "jwt_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 const TRACE_POLICY_KIND: &str = "jwt";
 
@@ -41,17 +39,11 @@ pub enum TokenError {
 
 	#[error("failed to strip validated credentials from the request: {0}")]
 	CredentialRemoval(String),
-
-	#[error("token introspection is unavailable: {0}")]
-	IntrospectionUnavailable(String),
-
-	#[error("token is inactive")]
-	Inactive,
 }
 
 #[derive(thiserror::Error, Debug)]
 pub enum JwkError {
-	#[error("failed to load JWKS: {0}")]
+	#[error("failed to load JWKS: {0:#}")]
 	JwkLoadError(anyhow::Error),
 	#[error("failed to parse JWKS: {0}")]
 	JwksParseError(#[from] serde_json::Error),
@@ -81,13 +73,13 @@ pub struct Jwt {
 	mode: Mode,
 	providers: Vec<Provider>,
 	location: AuthorizationLocation,
+	preserve_token: bool,
 }
 
 #[derive(Clone)]
 pub struct Provider {
 	issuer: String,
 	keys: HashMap<String, Jwk>,
-	introspection: Option<IntrospectionConfig>,
 	jwks_refresh: Option<JwksRefresh>,
 }
 
@@ -109,11 +101,14 @@ impl serde::Serialize for Jwt {
 			mode: Mode,
 			providers: &'a Vec<Provider>,
 			location: &'a AuthorizationLocation,
+			#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+			preserve_token: bool,
 		}
 		Serde {
 			mode: self.mode,
 			providers: &self.providers,
 			location: &self.location,
+			preserve_token: self.preserve_token,
 		}
 		.serialize(serializer)
 	}
@@ -143,55 +138,120 @@ impl Debug for Jwt {
 	}
 }
 
-#[apply(schema_de!)]
-#[serde(untagged)]
+#[derive(Debug, Clone)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[cfg_attr(
+	feature = "schema",
+	schemars(untagged, deny_unknown_fields, rename_all_fields = "camelCase")
+)]
 pub enum LocalJwtConfig {
 	/// Validate JWTs against one or more trusted token issuers.
-	#[serde(rename_all = "camelCase")]
 	Multi {
 		/// Controls whether requests must include a JWT and how validation failures are handled.
-		#[serde(default)]
+		#[cfg_attr(feature = "schema", schemars(default))]
 		mode: Mode,
 		/// Where to read the JWT from in incoming requests.
-		#[serde(default)]
+		#[cfg_attr(feature = "schema", schemars(default))]
 		location: AuthorizationLocation,
+		/// Keep a successfully validated JWT in its original location.
+		#[cfg_attr(feature = "schema", schemars(default))]
+		preserve_token: bool,
 		/// Trusted issuers and their signing keys.
 		providers: Vec<ProviderConfig>,
 	},
 	/// Validate JWTs against a single trusted token issuer.
-	#[serde(rename_all = "camelCase")]
 	Single {
 		/// Controls whether requests must include a JWT and how validation failures are handled.
-		#[serde(default)]
+		#[cfg_attr(feature = "schema", schemars(default))]
 		mode: Mode,
 		/// Where to read the JWT from in incoming requests.
-		#[serde(default)]
+		#[cfg_attr(feature = "schema", schemars(default))]
 		location: AuthorizationLocation,
-		/// Expected token issuer, matched against the JWT `iss` claim.
+		/// Keep a successfully validated JWT in its original location.
+		#[cfg_attr(feature = "schema", schemars(default))]
+		preserve_token: bool,
+		/// Expected token issuer. The JWT `iss` claim is required and must match.
 		issuer: String,
-		/// Accepted token audiences, matched against the JWT `aud` claim when set.
+		/// Accepted token audiences. A non-empty list requires a matching JWT `aud` claim.
 		audiences: Option<Vec<String>>,
 		/// JSON Web Key Set used to verify token signatures. Can be inline, from a file, or fetched remotely.
 		jwks: serdes::FileInlineOrRemote,
 		/// Claim requirements to enforce after the token signature is verified.
-		#[serde(default)]
+		#[cfg_attr(feature = "schema", schemars(default))]
 		jwt_validation_options: JWTValidationOptions,
 	},
 }
 
 #[apply(schema_de!)]
+struct LocalJwtMultiConfig {
+	#[serde(default)]
+	mode: Mode,
+	#[serde(default)]
+	location: AuthorizationLocation,
+	#[serde(default)]
+	preserve_token: bool,
+	providers: Vec<ProviderConfig>,
+}
+
+#[apply(schema_de!)]
+struct LocalJwtSingleConfig {
+	#[serde(default)]
+	mode: Mode,
+	#[serde(default)]
+	location: AuthorizationLocation,
+	#[serde(default)]
+	preserve_token: bool,
+	issuer: String,
+	audiences: Option<Vec<String>>,
+	jwks: serdes::FileInlineOrRemote,
+	#[serde(default)]
+	jwt_validation_options: JWTValidationOptions,
+}
+
+// Select the configuration shape before deserializing it so serde does not discard the
+// actionable error from each arm of an untagged enum.
+impl<'de> Deserialize<'de> for LocalJwtConfig {
+	fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+	where
+		D: serde::Deserializer<'de>,
+	{
+		let value = Value::deserialize(deserializer)?;
+		if value.get("providers").is_some() {
+			let config: LocalJwtMultiConfig =
+				serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+			Ok(Self::Multi {
+				mode: config.mode,
+				location: config.location,
+				preserve_token: config.preserve_token,
+				providers: config.providers,
+			})
+		} else {
+			let config: LocalJwtSingleConfig =
+				serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+			Ok(Self::Single {
+				mode: config.mode,
+				location: config.location,
+				preserve_token: config.preserve_token,
+				issuer: config.issuer,
+				audiences: config.audiences,
+				jwks: config.jwks,
+				jwt_validation_options: config.jwt_validation_options,
+			})
+		}
+	}
+}
+
+#[apply(schema_de!)]
 pub struct ProviderConfig {
-	/// Expected token issuer, matched against the JWT `iss` claim.
+	/// Expected token issuer. The JWT `iss` claim is required and must match.
 	pub issuer: String,
-	/// Accepted token audiences, matched against the JWT `aud` claim when set.
+	/// Accepted token audiences. A non-empty list requires a matching JWT `aud` claim.
 	pub audiences: Option<Vec<String>>,
 	/// JSON Web Key Set used to verify token signatures. Can be inline, from a file, or fetched remotely.
 	pub jwks: serdes::FileInlineOrRemote,
 	/// Signature algorithms accepted for this provider. The list must not be empty.
 	#[serde(deserialize_with = "deserialize_non_empty_algorithms")]
 	pub allowed_algorithms: Vec<JWTAlgorithm>,
-	/// Optional RFC 7662-style online token status check.
-	pub introspection: Option<IntrospectionConfig>,
 	/// Claim requirements to enforce after the token signature is verified.
 	#[serde(default)]
 	pub jwt_validation_options: JWTValidationOptions,
@@ -248,16 +308,6 @@ where
 	Ok(algorithms)
 }
 
-#[apply(schema_de!)]
-pub struct IntrospectionConfig {
-	/// RFC 7662-style introspection endpoint.
-	#[cfg_attr(feature = "schema", schemars(with = "String"))]
-	pub url: url::Url,
-	/// File containing the bearer credential used to authenticate introspection requests.
-	#[cfg_attr(feature = "schema", schemars(with = "String"))]
-	pub credential_file: PathBuf,
-}
-
 #[apply(schema_enum!)]
 #[derive(Default)]
 pub enum Mode {
@@ -281,9 +331,10 @@ pub enum Mode {
 /// claims such as `iat` and `jti` are **not** enforced by the underlying
 /// `jsonwebtoken` library and will be silently ignored.
 ///
-/// This only enforces **presence**. Standard claims like `exp` and `nbf`
-/// have their values validated independently (e.g., expiry is always checked
-/// when the `exp` claim is present, regardless of this setting).
+/// This only enforces **presence**. A configured issuer and non-empty audience
+/// list independently require `iss` and `aud`, respectively. Standard claims
+/// like `exp` and `nbf` have their values validated independently (e.g., expiry
+/// is always checked when the `exp` claim is present, regardless of this setting).
 ///
 /// Defaults to `["exp"]`.
 #[derive(Eq, PartialEq)]
@@ -292,7 +343,8 @@ pub struct JWTValidationOptions {
 	/// Claims that must be present in the token before validation.
 	/// Only "exp", "nbf", "aud", "iss", "sub" are enforced; others
 	/// (including "iat" and "jti") are ignored.
-	/// Defaults to ["exp"]. Use an empty list to require no claims.
+	/// Defaults to ["exp"]. Use an empty list to add no claim requirements beyond
+	/// those implied by the configured issuer and audiences.
 	#[serde(default = "default_required_claims")]
 	pub required_claims: HashSet<String>,
 }
@@ -330,33 +382,42 @@ impl LocalJwtConfig {
 		self,
 		resources: &crate::resource_manager::ResourceFetcher,
 	) -> Result<Jwt, JwkError> {
-		let (mode, authorization_location, providers_cfg, isolate_provider_failures) = match self {
-			LocalJwtConfig::Multi {
-				mode,
-				location: authorization_location,
-				providers,
-			} => (mode, authorization_location, providers, true),
-			LocalJwtConfig::Single {
-				mode,
-				location: authorization_location,
-				issuer,
-				audiences,
-				jwks,
-				jwt_validation_options,
-			} => (
-				mode,
-				authorization_location,
-				vec![ProviderConfig {
+		let (mode, authorization_location, preserve_token, providers_cfg, isolate_provider_failures) =
+			match self {
+				LocalJwtConfig::Multi {
+					mode,
+					location: authorization_location,
+					preserve_token,
+					providers,
+				} => (
+					mode,
+					authorization_location,
+					preserve_token,
+					providers,
+					true,
+				),
+				LocalJwtConfig::Single {
+					mode,
+					location: authorization_location,
+					preserve_token,
 					issuer,
 					audiences,
 					jwks,
-					allowed_algorithms: Vec::new(),
-					introspection: None,
 					jwt_validation_options,
-				}],
-				false,
-			),
-		};
+				} => (
+					mode,
+					authorization_location,
+					preserve_token,
+					vec![ProviderConfig {
+						issuer,
+						audiences,
+						jwks,
+						allowed_algorithms: Vec::new(),
+						jwt_validation_options,
+					}],
+					false,
+				),
+			};
 
 		let mut providers = Vec::with_capacity(providers_cfg.len());
 		for pc in providers_cfg {
@@ -391,7 +452,6 @@ impl LocalJwtConfig {
 					pc.issuer,
 					pc.audiences,
 					pc.allowed_algorithms,
-					pc.introspection,
 					pc.jwt_validation_options,
 				)
 			};
@@ -410,6 +470,7 @@ impl LocalJwtConfig {
 			mode,
 			providers,
 			location: authorization_location,
+			preserve_token,
 		})
 	}
 }
@@ -421,7 +482,7 @@ impl Provider {
 		audiences: Option<Vec<String>>,
 		jwt_validation_options: JWTValidationOptions,
 	) -> Result<Provider, JwkError> {
-		Self::from_jwks_inner(jwks, issuer, audiences, None, None, jwt_validation_options)
+		Self::from_jwks_inner(jwks, issuer, audiences, None, jwt_validation_options)
 	}
 
 	pub fn from_jwks_with_policy(
@@ -429,7 +490,6 @@ impl Provider {
 		issuer: String,
 		audiences: Option<Vec<String>>,
 		allowed_algorithms: Vec<JWTAlgorithm>,
-		introspection: Option<IntrospectionConfig>,
 		jwt_validation_options: JWTValidationOptions,
 	) -> Result<Provider, JwkError> {
 		Self::from_jwks_inner(
@@ -437,7 +497,6 @@ impl Provider {
 			issuer,
 			audiences,
 			Some(allowed_algorithms),
-			introspection,
 			jwt_validation_options,
 		)
 	}
@@ -447,7 +506,6 @@ impl Provider {
 		issuer: String,
 		audiences: Option<Vec<String>>,
 		allowed_algorithms: Option<Vec<JWTAlgorithm>>,
-		introspection: Option<IntrospectionConfig>,
 		jwt_validation_options: JWTValidationOptions,
 	) -> Result<Provider, JwkError> {
 		warn_unsupported_claims(&jwt_validation_options.required_claims);
@@ -538,19 +596,21 @@ impl Provider {
 			}
 			// The new() requires 1 algorithm, so just pass the first before we override it
 			let mut validation = Validation::new(*supported_algorithms.first().unwrap());
+			validation.validate_nbf = true;
 			validation.algorithms = supported_algorithms;
-			// only set audience if audiences were provided
-			// otherwise, disable audience validation
-			if let Some(audiences) = &audiences {
+			// Override required_spec_claims with the user-configured set. A configured
+			// issuer or audience also implies that the corresponding claim must exist;
+			// otherwise there is nothing to match against the configured value.
+			// validate_exp remains true, so exp is still validated if present.
+			validation.required_spec_claims = jwt_validation_options.required_claims.clone();
+			validation.set_issuer(std::slice::from_ref(&issuer));
+			validation.required_spec_claims.insert("iss".to_owned());
+			if let Some(audiences) = audiences.as_ref().filter(|audiences| !audiences.is_empty()) {
 				validation.set_audience(audiences);
+				validation.required_spec_claims.insert("aud".to_owned());
 			} else {
 				validation.validate_aud = false;
 			}
-			validation.set_issuer(std::slice::from_ref(&issuer));
-
-			// Override required_spec_claims with the user-configured set.
-			// validate_exp remains true, so exp is still validated if present.
-			validation.required_spec_claims = jwt_validation_options.required_claims.clone();
 
 			keys.insert(
 				kid,
@@ -564,67 +624,9 @@ impl Provider {
 		Ok(Provider {
 			issuer,
 			keys,
-			introspection,
 			jwks_refresh: None,
 		})
 	}
-
-	async fn introspect(&self, token: &str) -> Result<(), TokenError> {
-		let Some(config) = &self.introspection else {
-			return Ok(());
-		};
-		let credential = tokio::fs::read_to_string(&config.credential_file)
-			.await
-			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
-		let credential = SecretString::new(credential.trim().to_owned().into());
-		if credential.expose_secret().is_empty() {
-			return Err(TokenError::IntrospectionUnavailable(
-				"credential file is empty".to_string(),
-			));
-		}
-
-		let body = serde_urlencoded::to_string([("token", token)])
-			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
-		let client = reqwest::Client::builder()
-			.timeout(Duration::from_secs(5))
-			.build()
-			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
-		let response = client
-			.post(config.url.clone())
-			.header(
-				reqwest::header::AUTHORIZATION,
-				format!("Bearer {}", credential.expose_secret()),
-			)
-			.header(
-				reqwest::header::CONTENT_TYPE,
-				"application/x-www-form-urlencoded",
-			)
-			.body(body)
-			.send()
-			.await
-			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
-		if !response.status().is_success() {
-			return Err(TokenError::IntrospectionUnavailable(format!(
-				"endpoint returned {}",
-				response.status()
-			)));
-		}
-		let body = response
-			.bytes()
-			.await
-			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
-		let response: IntrospectionResponse = serde_json::from_slice(&body)
-			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
-		if !response.active {
-			return Err(TokenError::Inactive);
-		}
-		Ok(())
-	}
-}
-
-#[derive(Deserialize)]
-struct IntrospectionResponse {
-	active: bool,
 }
 
 impl Jwt {
@@ -632,11 +634,13 @@ impl Jwt {
 		providers: Vec<Provider>,
 		mode: Mode,
 		authorization_location: AuthorizationLocation,
+		preserve_token: bool,
 	) -> Jwt {
 		Jwt {
 			mode,
 			providers,
 			location: authorization_location,
+			preserve_token,
 		}
 	}
 }
@@ -645,6 +649,11 @@ impl Jwt {
 struct Jwk {
 	decoding: DecodingKey,
 	validation: Validation,
+}
+
+#[derive(serde::Deserialize)]
+struct UnverifiedIssuer {
+	iss: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -713,6 +722,10 @@ impl Jwt {
 		self.location.expression().into_iter()
 	}
 
+	pub(crate) fn has_token(&self, req: &Request) -> bool {
+		self.location.extract(req).is_some()
+	}
+
 	pub async fn apply(
 		&self,
 		log: Option<&mut RequestLog>,
@@ -740,7 +753,7 @@ impl Jwt {
 		if let Err(TokenError::UnknownKeyId(key_id)) = &validated {
 			self.request_jwks_refresh(key_id);
 		}
-		let (claims, provider) = match validated {
+		let (claims, _) = match validated {
 			Ok(validated) => validated,
 			Err(e) if self.mode == Mode::Permissive => {
 				dtrace::pol_result!(
@@ -759,33 +772,18 @@ impl Jwt {
 				return Err(e);
 			},
 		};
-		if let Err(e) = provider.introspect(&token).await {
-			if self.mode == Mode::Permissive {
-				dtrace::pol_result!(
-					dtrace::Warn,
-					Skip,
-					"token introspection failed ({e}), continue due to permissive mode"
-				);
-				return Ok(());
-			}
-			dtrace::pol_result!(
-				dtrace::Severity::Error,
-				Apply,
-				"rejected request because token introspection failed: {e}"
-			);
-			return Err(e);
-		}
 
 		if let Some(serde_json::Value::String(sub)) = claims.inner.get("sub")
 			&& let Some(log) = log
 		{
 			log.jwt_sub = Some(sub.to_string());
 		};
-		// Remove the token.
-		self
-			.location
-			.remove(req)
-			.map_err(|e| TokenError::CredentialRemoval(e.to_string()))?;
+		if !self.preserve_token {
+			self
+				.location
+				.remove(req)
+				.map_err(|e| TokenError::CredentialRemoval(e.to_string()))?;
+		}
 		// Insert the claims into extensions so we can reference it later
 		dtrace::pol_result!(
 			dtrace::Severity::Info,
@@ -834,33 +832,61 @@ impl Jwt {
 			TokenError::MissingKeyId
 		})?;
 
-		let mut matching_key = false;
-		let mut last_error = None;
+		let decode_with = |key: &Jwk| {
+			decode::<Map<String, Value>>(token, &key.decoding, &key.validation).map(|decoded_token| {
+				Claims {
+					inner: decoded_token.claims,
+					jwt: SecretString::new(token.into()),
+				}
+			})
+		};
+
+		// A kid is only unique within one issuer's JWKS, so different issuers can share a kid (Entra tenants share keys; unrelated IdPs can collide)
+		// Only the provider(s) whose configured issuer has the same iss claim as the token and whose JWKS has the same kid are tried.
+		// iss is read before verification to choose which providers to try. Once chosen, the iss, aud, exp, and signature are checked.
+		let iss = jsonwebtoken::dangerous::insecure_decode_claims::<UnverifiedIssuer>(token)
+			.ok()
+			.and_then(|claims| claims.iss);
+
+		let mut first_error = None;
 		for provider in &self.providers {
+			if iss.as_deref() != Some(provider.issuer.as_str()) {
+				continue;
+			}
 			let Some(key) = provider.keys.get(kid) else {
 				continue;
 			};
-			matching_key = true;
-			match decode::<Map<String, Value>>(token, &key.decoding, &key.validation) {
-				Ok(decoded_token) => {
-					return Ok((
-						Claims {
-							inner: decoded_token.claims,
-							jwt: SecretString::new(token.into()),
-						},
-						provider,
-					));
+			match decode_with(key) {
+				Ok(claims) => return Ok((claims, provider)),
+				Err(error) => {
+					debug!(?error, issuer = %provider.issuer, "Token is malformed or does not pass validation.");
+					first_error.get_or_insert(error);
 				},
-				Err(error) => last_error = Some(error),
 			}
 		}
-
-		if !matching_key {
-			debug!(%kid, "Token refers to an unknown key.");
-			return Err(TokenError::UnknownKeyId(kid.to_owned()));
+		if let Some(error) = first_error {
+			return Err(TokenError::Invalid(error));
 		}
-		let error = last_error.expect("a matching key must produce a decode result");
-		debug!(?error, "Token is malformed or does not pass validation.");
-		Err(TokenError::Invalid(error))
+
+		// No provider has both the token's iss and kid.
+		// Covers: unknown issuer, iss missing or not a string, and iss matches but kid doesn't.
+		// Falls back to the original, first provider that has the kid so that the same errors are produced.
+		let (provider, key) = self
+			.providers
+			.iter()
+			.find_map(|provider| provider.keys.get(kid).map(|key| (provider, key)))
+			.ok_or_else(|| {
+				debug!(%kid, "Token refers to an unknown key.");
+
+				TokenError::UnknownKeyId(kid.to_owned())
+			})?;
+
+		decode_with(key)
+			.map(|claims| (claims, provider))
+			.map_err(|error| {
+				debug!(?error, "Token is malformed or does not pass validation.");
+
+				TokenError::Invalid(error)
+			})
 	}
 }

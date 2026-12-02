@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::future::pending;
@@ -16,7 +17,7 @@ use tokio::time::{Instant, sleep_until};
 use tracing::{info, trace, warn};
 
 use crate::client::Client;
-use crate::http::Body;
+use crate::{apply, schema};
 
 const JWKS_TTL: Duration = Duration::from_mins(15);
 const OPENAPI_TTL: Duration = Duration::from_hours(24);
@@ -47,6 +48,66 @@ impl ResourceKind {
 pub enum ResourceRef {
 	File(PathBuf),
 	Http { url: http::Uri, kind: ResourceKind },
+}
+
+/// Restricts which resource files configuration API validation and xDS backend TLS may use.
+///
+/// The longest matching prefix wins. A tie goes to `deny`.
+#[apply(schema!)]
+#[derive(Default)]
+pub struct FileAccess {
+	/// Absolute path prefixes to allow. An empty list allows any path that passes the deny rules.
+	#[serde(default)]
+	pub allow: Vec<PathBuf>,
+	/// Absolute path prefixes to deny alongside the default prefixes `/dev`, `/proc`, and `/sys`.
+	#[serde(default)]
+	pub deny: Vec<PathBuf>,
+}
+
+impl FileAccess {
+	const BUILTIN_DENY: [&str; 3] = ["/dev", "/proc", "/sys"];
+
+	/// Checks the requested path and its resolved target against the prefix rules,
+	/// and that the target is a regular file.
+	pub fn check(&self, path: &Path) -> anyhow::Result<()> {
+		let resolved = fs_err::canonicalize(path)?;
+		let allowed = self.allowed(path, |prefix| prefix.to_path_buf())
+			&& self.allowed(&resolved, |prefix| {
+				fs_err::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf())
+			});
+		if !allowed {
+			anyhow::bail!(
+				"file {} is not allowed by config.fileAccess",
+				path.display()
+			);
+		}
+		if !fs_err::metadata(&resolved)?.is_file() {
+			anyhow::bail!("file {} is not a regular file", path.display());
+		}
+		Ok(())
+	}
+
+	fn allowed(&self, path: &Path, prefix: impl Fn(&Path) -> PathBuf) -> bool {
+		let longest = |prefixes: &mut dyn Iterator<Item = &Path>| {
+			prefixes
+				.map(&prefix)
+				.filter(|p| path.starts_with(p))
+				.map(|p| p.components().count())
+				.max()
+		};
+		let deny = longest(
+			&mut Self::BUILTIN_DENY
+				.iter()
+				.map(Path::new)
+				.chain(self.deny.iter().map(PathBuf::as_path)),
+		);
+		match (longest(&mut self.allow.iter().map(PathBuf::as_path)), deny) {
+			(Some(allow), Some(deny)) => allow > deny,
+			(Some(_), None) => true,
+			(None, Some(_)) => false,
+			(None, None) => self.allow.is_empty(),
+		}
+	}
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,7 +143,7 @@ pub struct ResourceFetchScope<'a> {
 #[derive(Clone, Debug)]
 enum ResourceFetcherMode {
 	Managed(ResourceManager),
-	CachedOrDirect(ResourceManager),
+	CachedOrDirect(ResourceManager, FileAccess),
 	Direct(Box<Client>),
 	FilesOnly,
 }
@@ -97,9 +158,10 @@ impl ResourceFetcher {
 	}
 
 	/// Reads from the manager cache when present, otherwise fetches once without retaining or watching.
-	pub fn cached_or_direct(manager: ResourceManager) -> Self {
+	/// Files must pass `file_access`, cached or not.
+	pub fn cached_or_direct(manager: ResourceManager, file_access: FileAccess) -> Self {
 		Self {
-			mode: ResourceFetcherMode::CachedOrDirect(manager),
+			mode: ResourceFetcherMode::CachedOrDirect(manager, file_access),
 			tracking: Default::default(),
 		}
 	}
@@ -128,17 +190,26 @@ impl ResourceFetcher {
 				self.track_resource(normalized.clone());
 				manager.fetch_and_wait_normalized(normalized).await
 			},
-			ResourceFetcherMode::CachedOrDirect(manager) => {
-				manager.fetch_cached_or_direct_normalized(normalized).await
+			ResourceFetcherMode::CachedOrDirect(manager, file_access) => {
+				manager
+					.fetch_cached_or_direct_normalized(normalized, file_access)
+					.await
 			},
 			ResourceFetcherMode::Direct(client) => fetch_direct(client.as_ref(), &normalized)
 				.await
 				.map(|r| r.content),
 			ResourceFetcherMode::FilesOnly => match normalized {
-				ResourceRef::File(path) => fs_err::tokio::read(&path)
-					.await
-					.with_context(|| format!("read resource file {}", path.display()))
-					.map(Bytes::from),
+				ResourceRef::File(path) => {
+					// CLI commands like `import` and `migrate` parse config without a runtime.
+					let content = if tokio::runtime::Handle::try_current().is_ok() {
+						fs_err::tokio::read(&path).await
+					} else {
+						fs_err::read(&path)
+					};
+					content
+						.with_context(|| format!("read resource file {}", path.display()))
+						.map(Bytes::from)
+				},
 				ResourceRef::Http { url, .. } => {
 					Err(anyhow!("resource fetcher cannot fetch HTTP resource {url}"))
 				},
@@ -198,6 +269,34 @@ impl ResourceFetcher {
 			tracking.insert(resource);
 		}
 	}
+}
+
+thread_local! {
+	static PARSE_FETCHER: RefCell<Option<ResourceFetcher>> = const { RefCell::new(None) };
+}
+
+/// Runs a synchronous config parse with `fetcher` available to serde hooks
+/// through [`parse_fetcher`].
+pub fn with_parse_fetcher<T>(fetcher: &ResourceFetcher, parse: impl FnOnce() -> T) -> T {
+	struct Clear;
+	impl Drop for Clear {
+		fn drop(&mut self) {
+			PARSE_FETCHER.with(|f| f.take());
+		}
+	}
+	PARSE_FETCHER.with(|f| f.replace(Some(fetcher.clone())));
+	let _clear = Clear;
+	parse()
+}
+
+/// The fetcher of the enclosing [`with_parse_fetcher`], or a files-only fetcher
+/// outside one.
+pub fn parse_fetcher() -> ResourceFetcher {
+	PARSE_FETCHER.with(|f| {
+		f.borrow()
+			.clone()
+			.unwrap_or_else(ResourceFetcher::files_only)
+	})
 }
 
 impl ResourceFetchScope<'_> {
@@ -372,11 +471,6 @@ impl ResourceManager {
 		self.inner.change_tx.subscribe()
 	}
 
-	pub async fn fetch_and_wait(&self, resource: ResourceRef) -> anyhow::Result<Bytes> {
-		let resource = normalize_resource(resource)?;
-		self.fetch_and_wait_normalized(resource).await
-	}
-
 	async fn fetch_and_wait_normalized(&self, resource: ResourceRef) -> anyhow::Result<Bytes> {
 		if let ResourceRef::File(path) = &resource {
 			self.watch_file(path)?;
@@ -401,15 +495,14 @@ impl ResourceManager {
 		Ok(content)
 	}
 
-	pub async fn fetch_cached_or_direct(&self, resource: ResourceRef) -> anyhow::Result<Bytes> {
-		let resource = normalize_resource(resource)?;
-		self.fetch_cached_or_direct_normalized(resource).await
-	}
-
 	async fn fetch_cached_or_direct_normalized(
 		&self,
 		resource: ResourceRef,
+		file_access: &FileAccess,
 	) -> anyhow::Result<Bytes> {
+		if let ResourceRef::File(path) = &resource {
+			file_access.check(path)?;
+		}
 		if let Some(content) = self.cached(&resource) {
 			return Ok(content);
 		}
@@ -419,12 +512,24 @@ impl ResourceManager {
 	}
 
 	pub fn retain_resources(&self, retained: HashSet<ResourceRef>) {
-		*self
-			.inner
-			.active_resources
-			.lock()
-			.expect("resource active set mutex poisoned") = retained.clone();
+		let previous = std::mem::replace(
+			&mut *self
+				.inner
+				.active_resources
+				.lock()
+				.expect("resource active set mutex poisoned"),
+			retained.clone(),
+		);
 		self.retain_cached_and_watched_resources(&retained);
+		// refresh_file ignores watch events for files that are not active yet, so a
+		// change between a new file's first read and this commit would be lost.
+		for resource in retained.difference(&previous) {
+			if let ResourceRef::File(path) = resource {
+				let manager = self.clone();
+				let path = path.clone();
+				tokio::spawn(async move { manager.refresh_file(path).await });
+			}
+		}
 	}
 
 	fn retain_active_resources(&self) {
@@ -579,7 +684,7 @@ impl ResourceManager {
 		let FetchResult { content, next } = match result {
 			Ok(result) => result,
 			Err(e) => {
-				warn!(resource = %resource_key(&resource), "failed to refresh resource: {e}");
+				warn!(resource = %resource_key(&resource), "failed to refresh resource: {e:#}");
 				if !self.is_active(&resource) {
 					return;
 				}
@@ -836,7 +941,7 @@ async fn fetch_direct(client: &Client, resource: &ResourceRef) -> anyhow::Result
 				.simple_call(
 					::http::Request::builder()
 						.uri(url)
-						.body(Body::empty())
+						.body(crate::http::Body::empty())
 						.expect("builder should succeed"),
 				)
 				.await
@@ -900,11 +1005,33 @@ mod tests {
 
 	use super::*;
 
+	#[test]
+	fn file_access_longest_prefix_wins() {
+		let allowed = |fa: &FileAccess, path: &str| fa.allowed(Path::new(path), |p| p.to_path_buf());
+
+		let default = FileAccess::default();
+		assert!(allowed(&default, "/etc/certs/tls.crt"));
+		assert!(!allowed(&default, "/dev/fd/2"));
+		assert!(!allowed(&default, "/proc/self/environ"));
+		assert!(allowed(&default, "/developer/key"));
+
+		let restricted = FileAccess {
+			allow: vec!["/etc/certs".into(), "/dev/shm/certs".into()],
+			deny: vec!["/etc/certs/private".into()],
+		};
+		assert!(allowed(&restricted, "/etc/certs/tls.crt"));
+		assert!(allowed(&restricted, "/dev/shm/certs/tls.crt"));
+		assert!(!allowed(&restricted, "/dev/shm/other"));
+		assert!(!allowed(&restricted, "/etc/certs/private/tls.key"));
+		assert!(!allowed(&restricted, "/etc/passwd"));
+	}
+
 	fn test_client() -> Client {
 		Client::new(
 			&crate::client::Config {
 				resolver_cfg: hickory_resolver::config::ResolverConfig::default(),
 				resolver_opts: hickory_resolver::config::ResolverOpts::default(),
+				max_ttl: None,
 			},
 			None,
 			crate::BackendConfig::default(),
@@ -1165,5 +1292,140 @@ mod tests {
 			.await
 			.expect("resource deletion should notify")
 			.expect("change channel should remain open");
+	}
+
+	#[tokio::test]
+	async fn failed_http_refresh_reschedules_a_retry_that_will_actually_fire() {
+		// A server that drops every connection fails at the transport level
+		// (like a real transient network blip), rather than a non-2xx status --
+		// `fetch_direct` only treats transport-level failures as errors, not HTTP
+		// error statuses. Keeping the listener bound prevents another test from
+		// reusing the port.
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		tokio::spawn(async move {
+			while let Ok((conn, _)) = listener.accept().await {
+				drop(conn);
+			}
+		});
+
+		let manager = ResourceManager::new(test_client()).unwrap();
+		let url: http::Uri = format!("http://{addr}/resource").parse().unwrap();
+		let resource = normalize_resource(ResourceRef::Http {
+			url,
+			kind: ResourceKind::Generic,
+		})
+		.unwrap();
+
+		// Simulate steady state after a prior successful fetch: cached content,
+		// active, with its next scheduled refresh far in the future.
+		let far_future = Instant::now() + Duration::from_secs(9_999);
+		manager.retain_resources(HashSet::from([resource.clone()]));
+		manager.store(
+			resource.clone(),
+			Bytes::from_static(b"v1"),
+			Some(far_future),
+		);
+
+		// This is the periodic scheduler's refresh attempt firing, exactly as
+		// `start_http_scheduler` invokes it -- it hits the closed port above.
+		manager
+			.refetch_and_notify_if_changed(resource.clone())
+			.await;
+
+		let entries = manager
+			.inner
+			.entries
+			.lock()
+			.expect("resource cache mutex poisoned");
+		let entry = entries.get(&resource).expect("entry should remain cached");
+		// A failed refresh must not touch the last-known-good content.
+		assert_eq!(entry.content, Bytes::from_static(b"v1"));
+		// The retry scheduled after the failure must be reflected in the cached
+		// entry's `next_refresh`, because `should_refresh` gates the scheduler's
+		// eventual retry on that value matching exactly. Before the fix,
+		// `next_refresh` here is still `far_future` (untouched by the failure
+		// path), so when the scheduler later pops the retry it never matches,
+		// the retry is silently dropped, and no refresh is ever scheduled again.
+		let scheduled_retry = entry.next_refresh.expect("a retry should be scheduled");
+		assert!(
+			scheduled_retry < far_future,
+			"failed refresh should reschedule sooner than the stale next_refresh from the last success"
+		);
+	}
+
+	#[tokio::test]
+	async fn parse_fetcher_reads_through_the_enclosing_managed_fetcher() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("root.pem");
+		fs_err::write(&file, "cert").unwrap();
+		let resource = normalize_resource(ResourceRef::File(file.clone())).unwrap();
+		let ResourceRef::File(abspath) = resource.clone() else {
+			unreachable!()
+		};
+		let manager = ResourceManager::new(test_client()).unwrap();
+		let resources = ResourceFetcher::managed(manager.clone());
+
+		scoped(&resources, || async {
+			let content = with_parse_fetcher(&resources, || {
+				futures::executor::block_on(parse_fetcher().fetch(ResourceRef::File(file.clone())))
+			})?;
+			assert_eq!(content, Bytes::from("cert"));
+			Ok(())
+		})
+		.await
+		.unwrap();
+
+		assert_eq!(manager.cached(&resource), Some(Bytes::from("cert")));
+		assert!(manager.is_active(&resource));
+		assert!(manager.inner.watched_files.contains(&abspath));
+		PARSE_FETCHER.with(|f| assert!(f.borrow().is_none()));
+	}
+
+	#[test]
+	fn parse_fetcher_reads_files_without_a_runtime() {
+		// `agentgateway migrate` parsing a config with a file-backed secret.
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("secret");
+		fs_err::write(&file, "s3cret").unwrap();
+
+		let content =
+			futures::executor::block_on(parse_fetcher().fetch(ResourceRef::File(file))).unwrap();
+		assert_eq!(content, Bytes::from("s3cret"));
+	}
+
+	#[tokio::test]
+	async fn a_change_after_the_parse_read_is_published() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("root.pem");
+		fs_err::write(&file, "old").unwrap();
+		let resource = normalize_resource(ResourceRef::File(file.clone())).unwrap();
+		let manager = ResourceManager::new(test_client()).unwrap();
+		let resources = ResourceFetcher::managed(manager.clone());
+		let mut changes = manager.subscribe_changes();
+
+		scoped(&resources, || async {
+			let content = with_parse_fetcher(&resources, || {
+				futures::executor::block_on(parse_fetcher().fetch(ResourceRef::File(file.clone())))
+			})?;
+			assert_eq!(content, Bytes::from("old"));
+			// The rest of the computation runs after the parse read.
+			fs_err::write(&file, "new").unwrap();
+			tokio::time::sleep(Duration::from_millis(500)).await;
+			Ok(())
+		})
+		.await
+		.unwrap();
+
+		tokio::time::timeout(Duration::from_secs(10), async {
+			loop {
+				if manager.cached(&resource) == Some(Bytes::from("new")) {
+					return;
+				}
+				changes.changed().await.unwrap();
+			}
+		})
+		.await
+		.expect("a change made after the parse read reaches the cache and is published");
 	}
 }

@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use agent_http::BufList;
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
@@ -10,7 +11,6 @@ use tokio::sync::mpsc::{Receiver, Sender};
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{BodySendMode, Error};
-use crate::http::buflist::BufList;
 use crate::http::{self, bufferbody};
 
 pub(super) enum BufferedBodyPhase {
@@ -188,6 +188,7 @@ pin_project! {
 	// original body for the rest of the stream.
 	struct RemainderBody {
 		prefix: Option<Bytes>,
+		eof: bool,
 		#[pin]
 		inner: http::Body,
 	}
@@ -195,7 +196,11 @@ pin_project! {
 
 impl RemainderBody {
 	fn new(prefix: Option<Bytes>, inner: http::Body) -> Self {
-		Self { prefix, inner }
+		Self {
+			prefix,
+			eof: false,
+			inner,
+		}
 	}
 }
 
@@ -213,11 +218,19 @@ impl Body for RemainderBody {
 		{
 			return Poll::Ready(Some(Ok(Frame::data(prefix))));
 		}
-		this.inner.poll_frame(cx)
+		if *this.eof {
+			return Poll::Ready(None);
+		}
+		let frame = this.inner.poll_frame(cx);
+		if matches!(&frame, Poll::Ready(None)) {
+			*this.eof = true;
+		}
+		frame
 	}
 
 	fn is_end_stream(&self) -> bool {
-		self.prefix.as_ref().map(Bytes::is_empty).unwrap_or(true) && self.inner.is_end_stream()
+		self.prefix.as_ref().map(Bytes::is_empty).unwrap_or(true)
+			&& (self.eof || self.inner.is_end_stream())
 	}
 
 	fn size_hint(&self) -> SizeHint {
@@ -330,15 +343,16 @@ pub(super) fn attach_request_body_channel(
 	req: http::Request,
 	rx_chunk: &mut Option<Receiver<Result<Frame<Bytes>, Infallible>>>,
 ) -> (http::Request, http::Body) {
-	let (parts, body) = req.into_parts();
+	let (parts, mut managed_body) = req.into_parts();
+	// Only input content goes to ext-proc. Recording and lifecycle observers
+	// belong to the processed output, including full-duplex and buffered modes.
+	let body = managed_body.take_content();
 	let rx_chunk = rx_chunk
 		.take()
 		.expect("request body channel should only be attached once");
 	let upstream_body = http_body_util::StreamBody::new(ReceiverStream::new(rx_chunk));
-	(
-		http::Request::from_parts(parts, http::Body::new(upstream_body)),
-		body,
-	)
+	managed_body.replace_content(agent_http::RawBody::new(upstream_body).into());
+	(http::Request::from_parts(parts, managed_body), body)
 }
 
 #[cfg(debug_assertions)]
@@ -409,4 +423,42 @@ pub(super) fn start_buffered_response_body(
 		max_response_bytes,
 		"failed to read response body for buffering",
 	))
+}
+
+#[cfg(test)]
+mod tests {
+	use http_body_util::BodyExt;
+
+	use super::*;
+
+	#[tokio::test]
+	async fn remainder_body_does_not_repoll_inner_after_eof() {
+		let inner = http::Body::new(http_body_util::StreamBody::new(
+			futures_util::stream::unfold(false, |emitted| async move {
+				if emitted {
+					None
+				} else {
+					Some((
+						Ok::<_, axum_core::Error>(Frame::data(Bytes::from_static(b"body"))),
+						true,
+					))
+				}
+			}),
+		));
+		let mut body = http::Body::new(RemainderBody::new(
+			Some(Bytes::from_static(b"prefix")),
+			inner,
+		));
+
+		assert!(
+			body.frame().await.is_some(),
+			"prefix frame should be present"
+		);
+		assert!(
+			body.frame().await.is_some(),
+			"inner data frame should be present"
+		);
+		assert!(body.frame().await.is_none(), "stream should report EOF");
+		assert!(body.frame().await.is_none(), "stream must remain at EOF");
+	}
 }
