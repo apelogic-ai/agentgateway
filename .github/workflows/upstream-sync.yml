@@ -1,0 +1,138 @@
+name: Upstream sync
+
+# Once a day, when upstream (agentgateway/agentgateway) has new commits on main, opens a pull request that merges
+# them into this fork. A real merge (two parents) keeps upstream's history, so the next sync starts from it.
+# - Conflicts only in lockfiles (Cargo.lock, go.sum, package-lock.json) take upstream's side: upstream's
+#   dependency versions win, which also retires local patches upstream now covers.
+# - Any other conflict stops: nothing is resolved silently. The run fails and comments on the tracking issue.
+# - The pull request lists the local patches (the cve-fix flow's "local-patch:" lines) the merge retired and the
+#   ones that stay local.
+# - Nothing new upstream, or a sync pull request already open for the same upstream commit: it says nothing.
+# Merge the pull request with a merge commit, not a squash: a squash drops upstream's history.
+#
+# The token is a short-lived installation token of the pilot GitHub App, so the pull request runs CI (one opened
+# with GITHUB_TOKEN would not). Secrets: UPSTREAM_SYNC_APP_CLIENT_ID and UPSTREAM_SYNC_APP_PRIVATE_KEY.
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: agentgateway/agentgateway
+  UPSTREAM_BRANCH: main
+  TRACKING_ISSUE: apelogic-ai/steward-run#147
+
+jobs:
+  sync:
+    if: github.repository == 'apelogic-ai/agentgateway'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Mint a short-lived App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.UPSTREAM_SYNC_APP_CLIENT_ID }}
+          private-key: ${{ secrets.UPSTREAM_SYNC_APP_PRIVATE_KEY }}
+          owner: apelogic-ai
+          repositories: agentgateway,steward-run
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+          permission-issues: write
+
+      - name: Check out the fork
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Fetch upstream and decide whether there is anything to merge
+        id: upstream
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH"
+          head="$(git rev-parse "upstream/${UPSTREAM_BRANCH}")"
+          short="$(git rev-parse --short=12 "$head")"
+          echo "sha=$head" >> "$GITHUB_OUTPUT"
+          echo "branch=upstream-sync/$short" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "$head" HEAD; then
+            echo "Nothing new upstream."
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --heads origin "upstream-sync/$short" >/dev/null; then
+            echo "A sync for upstream $short is already open."
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream
+        if: steps.upstream.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ steps.upstream.outputs.branch }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "upstream-sync[bot]"
+          git config user.email "upstream-sync@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          message="Merge upstream ${UPSTREAM_REPOSITORY} ${UPSTREAM_BRANCH} (${UPSTREAM_SHA:0:12})"
+          if git merge --no-ff --no-edit -m "$message" "$UPSTREAM_SHA"; then
+            exit 0
+          fi
+          conflicted="$(git diff --name-only --diff-filter=U)"
+          others="$(printf '%s\n' "$conflicted" | grep -Ev '(^|/)(Cargo\.lock|go\.sum|package-lock\.json)$' || true)"
+          if [ -n "$others" ]; then
+            git merge --abort
+            body="$(printf 'The upstream sync stopped: merging %s (%s) conflicts outside lockfiles, and nothing is resolved automatically. Merge it by hand.\n\nConflicting files:\n%s\n\nRun: %s' \
+              "$UPSTREAM_REPOSITORY" "${UPSTREAM_SHA:0:12}" "$(printf '%s\n' "$others" | sed 's/^/- /')" "$RUN_URL")"
+            gh issue comment "${TRACKING_ISSUE#*#}" --repo "${TRACKING_ISSUE%#*}" --body "$body"
+            echo "::error::Upstream merge conflicts outside lockfiles: $(printf '%s\n' "$others" | tr '\n' ' ')"
+            exit 1
+          fi
+          # Only lockfiles conflict: upstream's dependency versions win.
+          printf '%s\n' "$conflicted" | while IFS= read -r file; do
+            git checkout --theirs -- "$file"
+            git add -- "$file"
+          done
+          git commit --no-edit
+
+      - name: Install Node
+        if: steps.upstream.outputs.merge == 'true'
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.21.0
+
+      - name: Open the sync pull request
+        if: steps.upstream.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          BRANCH: ${{ steps.upstream.outputs.branch }}
+          UPSTREAM_SHA: ${{ steps.upstream.outputs.sha }}
+        run: |
+          set -euo pipefail
+          gh pr list --repo "$GITHUB_REPOSITORY" --state merged --search 'local-patch in:body' --limit 200 \
+            --json number,body > "$RUNNER_TEMP/merged-prs.json"
+          node .github/scripts/local-patches.mjs "$RUNNER_TEMP/merged-prs.json" "$UPSTREAM_SHA" > "$RUNNER_TEMP/patches.md"
+          commits="$(git rev-list --count "HEAD^1..$UPSTREAM_SHA")"
+          {
+            printf 'Merges %s commits from %s %s up to %s.\n\n' "$commits" "$UPSTREAM_REPOSITORY" "$UPSTREAM_BRANCH" "${UPSTREAM_SHA:0:12}"
+            printf 'Merge this with a **merge commit**, not a squash: a squash drops upstream history, and the next sync conflicts again.\n\n'
+            printf 'Tracking: %s\n\n' "$TRACKING_ISSUE"
+            cat "$RUNNER_TEMP/patches.md"
+          } > "$RUNNER_TEMP/body.md"
+          git push origin "$BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --title "Merge upstream ${UPSTREAM_REPOSITORY} (${UPSTREAM_SHA:0:12})" --body-file "$RUNNER_TEMP/body.md"
