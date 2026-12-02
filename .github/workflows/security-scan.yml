@@ -29,11 +29,11 @@ jobs:
       && (github.ref != 'refs/heads/main' || github.event_name == 'pull_request')
     permissions:
       contents: read
-    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@0f9534c55a95c1f057129f78f2375606c1651ea8
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@acba85422090dc33aee4659a73fd9ce731faa71d
     with:
       repository: apelogic-ai/agentgateway
       mode: plan
-      scan-ref: 0f9534c55a95c1f057129f78f2375606c1651ea8
+      scan-ref: acba85422090dc33aee4659a73fd9ce731faa71d
       cargo-manifests: Cargo.toml
       npm-lockfiles: ui/package-lock.json
       go-modules: |
@@ -47,11 +47,11 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@0f9534c55a95c1f057129f78f2375606c1651ea8
+    uses: apelogic-ai/steward-run/.github/workflows/security-scan.yml@acba85422090dc33aee4659a73fd9ce731faa71d
     with:
       repository: apelogic-ai/agentgateway
       mode: sync
-      scan-ref: 0f9534c55a95c1f057129f78f2375606c1651ea8
+      scan-ref: acba85422090dc33aee4659a73fd9ce731faa71d
       cargo-manifests: Cargo.toml
       npm-lockfiles: ui/package-lock.json
       go-modules: |
