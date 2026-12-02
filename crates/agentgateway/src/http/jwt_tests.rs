@@ -2,10 +2,12 @@ use std::collections::HashSet;
 
 use itertools::Itertools;
 use serde_json::json;
+use wiremock::matchers::{body_string_contains, header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{
-	JWTAlgorithm, JWTValidationOptions, JwkError, JwksRefresh, Jwt, LocalJwtConfig, Mode, Provider,
-	ProviderConfig, TokenError,
+	IntrospectionConfig, JWTAlgorithm, JWTValidationOptions, JwkError, JwksRefresh, Jwt,
+	LocalJwtConfig, Mode, Provider, ProviderConfig, TokenError,
 };
 use crate::serdes::FileInlineOrRemote;
 use crate::telemetry::log::MetricsConfig;
@@ -141,13 +143,17 @@ fn test_deserialize_multi_provider_with_jwt_validation_options() {
 }
 
 #[test]
-fn test_deserialize_multi_provider_algorithm_policy() {
+fn test_deserialize_multi_provider_enforcement_contract() {
 	let json = r#"{
 		"providers": [{
 			"issuer": "https://issuer.example.com",
 			"audiences": ["https://gateway.example.com/mcp"],
 			"jwks": { "url": "https://issuer.example.com/.well-known/jwks.json" },
-			"allowedAlgorithms": ["EdDSA"]
+			"allowedAlgorithms": ["EdDSA"],
+			"introspection": {
+				"url": "https://issuer.example.com/oauth/introspect",
+				"credentialFile": "/var/run/secrets/mcp-gateway/introspection/issuer-0"
+			}
 		}]
 	}"#;
 	let config: LocalJwtConfig = serde_json::from_str(json).unwrap();
@@ -155,6 +161,15 @@ fn test_deserialize_multi_provider_algorithm_policy() {
 		panic!("expected Multi variant");
 	};
 	assert_eq!(providers[0].allowed_algorithms, vec![JWTAlgorithm::EdDsa]);
+	let introspection = providers[0].introspection.as_ref().unwrap();
+	assert_eq!(
+		introspection.url.as_str(),
+		"https://issuer.example.com/oauth/introspect"
+	);
+	assert_eq!(
+		introspection.credential_file,
+		std::path::PathBuf::from("/var/run/secrets/mcp-gateway/introspection/issuer-0")
+	);
 }
 
 #[test]
@@ -196,6 +211,7 @@ fn unavailable_provider() -> ProviderConfig {
 				.unwrap(),
 		},
 		allowed_algorithms: vec![JWTAlgorithm::Es256],
+		introspection: None,
 		jwt_validation_options: JWTValidationOptions::default(),
 	}
 }
@@ -213,6 +229,7 @@ async fn test_multi_provider_jwks_failure_preserves_healthy_provider() {
 				audiences: Some(vec!["gateway".into()]),
 				jwks: inline_test_jwks(),
 				allowed_algorithms: vec![JWTAlgorithm::Es256],
+				introspection: None,
 				jwt_validation_options: JWTValidationOptions::default(),
 			},
 		],
@@ -570,6 +587,7 @@ fn test_jwt_rejects_algorithm_outside_provider_allowlist() {
 		"https://issuer.example.com".into(),
 		Some(vec!["gateway".into()]),
 		vec![JWTAlgorithm::Es256],
+		None,
 		JWTValidationOptions::default(),
 	)
 	.unwrap();
@@ -602,6 +620,118 @@ fn request_with_bearer(token: &str) -> crate::http::Request {
 	request
 }
 
+fn valid_test_token(kid: &str, issuer: &str, audience: &str) -> String {
+	use std::time::{SystemTime, UNIX_EPOCH};
+
+	let exp = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap()
+		.as_secs()
+		+ 600;
+	build_signed_token(kid, issuer, audience, exp)
+}
+
+fn introspection_credential_file() -> tempfile::NamedTempFile {
+	use std::io::Write;
+
+	let mut file = tempfile::NamedTempFile::new().unwrap();
+	writeln!(file, "runtime-secret").unwrap();
+	file
+}
+
+fn configure_introspection(
+	jwt: &mut Jwt,
+	server: &MockServer,
+	credential_file: &tempfile::NamedTempFile,
+) {
+	jwt.providers[0].introspection = Some(IntrospectionConfig {
+		url: format!("{}/introspect", server.uri()).parse().unwrap(),
+		credential_file: credential_file.path().to_path_buf(),
+	});
+}
+
+#[tokio::test]
+async fn test_apply_accepts_active_introspection_response() {
+	let server = MockServer::start().await;
+	Mock::given(method("POST"))
+		.and(path("/introspect"))
+		.and(header("authorization", "Bearer runtime-secret"))
+		.and(body_string_contains("token="))
+		.respond_with(ResponseTemplate::new(200).set_body_json(json!({ "active": true })))
+		.mount(&server)
+		.await;
+
+	let (mut jwt, kid, issuer, audience) = setup_test_jwt();
+	let credential_file = introspection_credential_file();
+	configure_introspection(&mut jwt, &server, &credential_file);
+	let token = valid_test_token(kid, issuer, audience);
+	let mut request = request_with_bearer(&token);
+
+	jwt.apply(None, &mut request).await.unwrap();
+	assert!(request.extensions().get::<super::Claims>().is_some());
+}
+
+#[tokio::test]
+async fn test_apply_rejects_inactive_introspection_response() {
+	let server = MockServer::start().await;
+	Mock::given(method("POST"))
+		.and(path("/introspect"))
+		.respond_with(ResponseTemplate::new(200).set_body_json(json!({ "active": false })))
+		.mount(&server)
+		.await;
+
+	let (mut jwt, kid, issuer, audience) = setup_test_jwt();
+	let credential_file = introspection_credential_file();
+	configure_introspection(&mut jwt, &server, &credential_file);
+	let mut request = request_with_bearer(&valid_test_token(kid, issuer, audience));
+
+	assert!(matches!(
+		jwt.apply(None, &mut request).await,
+		Err(TokenError::Inactive)
+	));
+}
+
+#[tokio::test]
+async fn test_apply_rejects_unavailable_or_malformed_introspection_response() {
+	for response in [
+		ResponseTemplate::new(503),
+		ResponseTemplate::new(200).set_body_string("not-json"),
+	] {
+		let server = MockServer::start().await;
+		Mock::given(method("POST"))
+			.and(path("/introspect"))
+			.respond_with(response)
+			.mount(&server)
+			.await;
+
+		let (mut jwt, kid, issuer, audience) = setup_test_jwt();
+		let credential_file = introspection_credential_file();
+		configure_introspection(&mut jwt, &server, &credential_file);
+		let mut request = request_with_bearer(&valid_test_token(kid, issuer, audience));
+
+		assert!(matches!(
+			jwt.apply(None, &mut request).await,
+			Err(TokenError::IntrospectionUnavailable(_))
+		));
+	}
+}
+
+#[tokio::test]
+async fn test_apply_rejects_missing_introspection_credential_file() {
+	let server = MockServer::start().await;
+	let (mut jwt, kid, issuer, audience) = setup_test_jwt();
+	jwt.providers[0].introspection = Some(IntrospectionConfig {
+		url: format!("{}/introspect", server.uri()).parse().unwrap(),
+		credential_file: "/missing/introspection-credential".into(),
+	});
+	let mut request = request_with_bearer(&valid_test_token(kid, issuer, audience));
+
+	assert!(matches!(
+		jwt.apply(None, &mut request).await,
+		Err(TokenError::IntrospectionUnavailable(_))
+	));
+}
+
 #[tokio::test]
 async fn test_unknown_key_requests_one_rate_limited_remote_refresh() {
 	let manager = test_resource_manager();
@@ -622,6 +752,7 @@ async fn test_unknown_key_requests_one_rate_limited_remote_refresh() {
 		"https://issuer.example.com".into(),
 		Some(vec!["gateway".into()]),
 		vec![JWTAlgorithm::Es256],
+		None,
 		JWTValidationOptions::default(),
 	)
 	.unwrap();

@@ -1,11 +1,13 @@
 // Inspired by https://github.com/cdriehuys/axum-jwks/blob/main/axum-jwks/src/jwks.rs (MIT license)
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::str::FromStr;
+use std::time::Duration;
 
 use ::cel::types::dynamic::DynamicType;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, JwkSet, KeyAlgorithm};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
 
 use crate::http::Request;
@@ -39,6 +41,12 @@ pub enum TokenError {
 
 	#[error("failed to strip validated credentials from the request: {0}")]
 	CredentialRemoval(String),
+
+	#[error("token introspection is unavailable: {0}")]
+	IntrospectionUnavailable(String),
+
+	#[error("token is inactive")]
+	Inactive,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -80,6 +88,7 @@ pub struct Jwt {
 pub struct Provider {
 	issuer: String,
 	keys: HashMap<String, Jwk>,
+	introspection: Option<IntrospectionConfig>,
 	jwks_refresh: Option<JwksRefresh>,
 }
 
@@ -252,6 +261,8 @@ pub struct ProviderConfig {
 	/// Signature algorithms accepted for this provider. The list must not be empty.
 	#[serde(deserialize_with = "deserialize_non_empty_algorithms")]
 	pub allowed_algorithms: Vec<JWTAlgorithm>,
+	/// Optional RFC 7662-style online token status check.
+	pub introspection: Option<IntrospectionConfig>,
 	/// Claim requirements to enforce after the token signature is verified.
 	#[serde(default)]
 	pub jwt_validation_options: JWTValidationOptions,
@@ -306,6 +317,16 @@ where
 		));
 	}
 	Ok(algorithms)
+}
+
+#[apply(schema_de!)]
+pub struct IntrospectionConfig {
+	/// RFC 7662-style introspection endpoint.
+	#[cfg_attr(feature = "schema", schemars(with = "String"))]
+	pub url: url::Url,
+	/// File containing the bearer credential used to authenticate introspection requests.
+	#[cfg_attr(feature = "schema", schemars(with = "String"))]
+	pub credential_file: PathBuf,
 }
 
 #[apply(schema_enum!)]
@@ -413,6 +434,7 @@ impl LocalJwtConfig {
 						audiences,
 						jwks,
 						allowed_algorithms: Vec::new(),
+						introspection: None,
 						jwt_validation_options,
 					}],
 					false,
@@ -452,6 +474,7 @@ impl LocalJwtConfig {
 					pc.issuer,
 					pc.audiences,
 					pc.allowed_algorithms,
+					pc.introspection,
 					pc.jwt_validation_options,
 				)
 			};
@@ -482,7 +505,7 @@ impl Provider {
 		audiences: Option<Vec<String>>,
 		jwt_validation_options: JWTValidationOptions,
 	) -> Result<Provider, JwkError> {
-		Self::from_jwks_inner(jwks, issuer, audiences, None, jwt_validation_options)
+		Self::from_jwks_inner(jwks, issuer, audiences, None, None, jwt_validation_options)
 	}
 
 	pub fn from_jwks_with_policy(
@@ -490,6 +513,7 @@ impl Provider {
 		issuer: String,
 		audiences: Option<Vec<String>>,
 		allowed_algorithms: Vec<JWTAlgorithm>,
+		introspection: Option<IntrospectionConfig>,
 		jwt_validation_options: JWTValidationOptions,
 	) -> Result<Provider, JwkError> {
 		Self::from_jwks_inner(
@@ -497,6 +521,7 @@ impl Provider {
 			issuer,
 			audiences,
 			Some(allowed_algorithms),
+			introspection,
 			jwt_validation_options,
 		)
 	}
@@ -506,6 +531,7 @@ impl Provider {
 		issuer: String,
 		audiences: Option<Vec<String>>,
 		allowed_algorithms: Option<Vec<JWTAlgorithm>>,
+		introspection: Option<IntrospectionConfig>,
 		jwt_validation_options: JWTValidationOptions,
 	) -> Result<Provider, JwkError> {
 		warn_unsupported_claims(&jwt_validation_options.required_claims);
@@ -624,9 +650,67 @@ impl Provider {
 		Ok(Provider {
 			issuer,
 			keys,
+			introspection,
 			jwks_refresh: None,
 		})
 	}
+
+	async fn introspect(&self, token: &str) -> Result<(), TokenError> {
+		let Some(config) = &self.introspection else {
+			return Ok(());
+		};
+		let credential = tokio::fs::read_to_string(&config.credential_file)
+			.await
+			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
+		let credential = SecretString::new(credential.trim().to_owned().into());
+		if credential.expose_secret().is_empty() {
+			return Err(TokenError::IntrospectionUnavailable(
+				"credential file is empty".to_string(),
+			));
+		}
+
+		let body = serde_urlencoded::to_string([("token", token)])
+			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
+		let client = reqwest::Client::builder()
+			.timeout(Duration::from_secs(5))
+			.build()
+			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
+		let response = client
+			.post(config.url.clone())
+			.header(
+				reqwest::header::AUTHORIZATION,
+				format!("Bearer {}", credential.expose_secret()),
+			)
+			.header(
+				reqwest::header::CONTENT_TYPE,
+				"application/x-www-form-urlencoded",
+			)
+			.body(body)
+			.send()
+			.await
+			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
+		if !response.status().is_success() {
+			return Err(TokenError::IntrospectionUnavailable(format!(
+				"endpoint returned {}",
+				response.status()
+			)));
+		}
+		let body = response
+			.bytes()
+			.await
+			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
+		let response: IntrospectionResponse = serde_json::from_slice(&body)
+			.map_err(|error| TokenError::IntrospectionUnavailable(error.to_string()))?;
+		if !response.active {
+			return Err(TokenError::Inactive);
+		}
+		Ok(())
+	}
+}
+
+#[derive(Deserialize)]
+struct IntrospectionResponse {
+	active: bool,
 }
 
 impl Jwt {
@@ -753,7 +837,7 @@ impl Jwt {
 		if let Err(TokenError::UnknownKeyId(key_id)) = &validated {
 			self.request_jwks_refresh(key_id);
 		}
-		let (claims, _) = match validated {
+		let (claims, provider) = match validated {
 			Ok(validated) => validated,
 			Err(e) if self.mode == Mode::Permissive => {
 				dtrace::pol_result!(
@@ -772,6 +856,23 @@ impl Jwt {
 				return Err(e);
 			},
 		};
+		// Boxed so the HTTP call's future does not grow every request future that awaits `apply`.
+		if let Err(e) = Box::pin(provider.introspect(&token)).await {
+			if self.mode == Mode::Permissive {
+				dtrace::pol_result!(
+					dtrace::Warn,
+					Skip,
+					"token introspection failed ({e}), continue due to permissive mode"
+				);
+				return Ok(());
+			}
+			dtrace::pol_result!(
+				dtrace::Severity::Error,
+				Apply,
+				"rejected request because token introspection failed: {e}"
+			);
+			return Err(e);
+		}
 
 		if let Some(serde_json::Value::String(sub)) = claims.inner.get("sub")
 			&& let Some(log) = log

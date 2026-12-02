@@ -841,8 +841,11 @@ fn invalid_token_description(error: &http::jwt::TokenError) -> Option<&'static s
 		TokenError::Invalid(_)
 		| TokenError::InvalidHeader(_)
 		| TokenError::MissingKeyId
-		| TokenError::UnknownKeyId(_) => Some("The bearer token is invalid"),
-		TokenError::Missing | TokenError::CredentialRemoval(_) => None,
+		| TokenError::UnknownKeyId(_)
+		| TokenError::Inactive => Some("The bearer token is invalid"),
+		TokenError::Missing
+		| TokenError::CredentialRemoval(_)
+		| TokenError::IntrospectionUnavailable(_) => None,
 	}
 }
 
@@ -1041,6 +1044,28 @@ pub fn resolve_simple_backend_with_binds(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn introspection_failures_are_authentication_challenges() {
+		let inactive = ProxyError::JwtAuthenticationFailure(http::jwt::TokenError::Inactive)
+			.into_response_with_grpc(false);
+		assert_eq!(inactive.status(), StatusCode::UNAUTHORIZED);
+		let www = inactive.headers()[hyper::header::WWW_AUTHENTICATE]
+			.to_str()
+			.unwrap();
+		assert!(www.contains("error=\"invalid_token\""), "{www}");
+
+		let unavailable = ProxyError::JwtAuthenticationFailure(
+			http::jwt::TokenError::IntrospectionUnavailable("endpoint returned 503".into()),
+		)
+		.into_response_with_grpc(false);
+		assert_eq!(unavailable.status(), StatusCode::UNAUTHORIZED);
+		let www = unavailable.headers()[hyper::header::WWW_AUTHENTICATE]
+			.to_str()
+			.unwrap();
+		assert!(!www.contains("invalid_token"), "{www}");
+		assert!(!www.contains("503"), "{www}");
+	}
 
 	#[test]
 	fn credential_removal_failure_is_not_an_authentication_challenge() {

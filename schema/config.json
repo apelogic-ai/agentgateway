@@ -5507,6 +5507,17 @@
             "$ref": "#/$defs/JWTAlgorithm"
           }
         },
+        "introspection": {
+          "description": "Optional online token status check performed after signature and claim validation.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntrospectionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "discoverable": {
           "description": "Whether this provider should be used when deriving MCP protected-resource metadata.",
           "type": "boolean",
@@ -5550,6 +5561,24 @@
         "ES256",
         "ES384",
         "EdDSA"
+      ]
+    },
+    "IntrospectionConfig": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "description": "RFC 7662-style introspection endpoint.",
+          "type": "string"
+        },
+        "credentialFile": {
+          "description": "File containing the bearer credential used to authenticate introspection requests.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "url",
+        "credentialFile"
       ]
     },
     "JWTValidationOptions": {
@@ -7328,6 +7357,17 @@
           "items": {
             "$ref": "#/$defs/JWTAlgorithm"
           }
+        },
+        "introspection": {
+          "description": "Optional RFC 7662-style online token status check.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IntrospectionConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "jwtValidationOptions": {
           "description": "Claim requirements to enforce after the token signature is verified.",

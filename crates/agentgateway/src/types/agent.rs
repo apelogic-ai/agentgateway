@@ -3411,6 +3411,8 @@ pub struct LocalMcpAuthenticationProvider {
 	pub jwks: Option<FileInlineOrRemote>,
 	/// Signature algorithms accepted for this provider. The list must not be empty.
 	pub allowed_algorithms: Vec<http::jwt::JWTAlgorithm>,
+	/// Optional online token status check performed after signature and claim validation.
+	pub introspection: Option<http::jwt::IntrospectionConfig>,
 	/// Whether this provider should be used when deriving MCP protected-resource metadata.
 	#[serde(default = "default_mcp_provider_discoverable")]
 	pub discoverable: bool,
@@ -3499,6 +3501,7 @@ impl LocalMcpAuthenticationProvider {
 			audiences: Some(self.audiences.clone()),
 			jwks: self.resolved_jwks()?,
 			allowed_algorithms: self.allowed_algorithms.clone(),
+			introspection: self.introspection.clone(),
 			jwt_validation_options: self.jwt_validation_options.clone(),
 		})
 	}
@@ -3515,6 +3518,7 @@ impl LocalMcpAuthentication {
 			provider: self.provider.clone(),
 			jwks: self.jwks.clone(),
 			allowed_algorithms: Vec::new(),
+			introspection: None,
 			discoverable: true,
 			jwt_validation_options: self.jwt_validation_options.clone(),
 			client_id: self.client_id.clone(),
@@ -4277,6 +4281,36 @@ resourceMetadata:
 		let provider = auth.metadata_provider().unwrap();
 
 		assert_eq!(provider.issuer, "https://interactive.example.com");
+	}
+
+	#[test]
+	fn test_local_mcp_authentication_forwards_provider_enforcement_contract() {
+		let config: LocalMcpAuthentication = serde_json::from_value(serde_json::json!({
+			"resourceMetadata": { "mcpResourceUri": "https://gateway.example.com/mcp" },
+			"providers": [{
+				"issuer": "https://issuer.example.com",
+				"audiences": ["https://gateway.example.com/mcp"],
+				"jwks": { "url": "https://issuer.example.com/.well-known/jwks.json" },
+				"allowedAlgorithms": ["EdDSA"],
+				"introspection": {
+					"url": "https://issuer.example.com/oauth/introspect",
+					"credentialFile": "/var/run/secrets/mcp-gateway/introspection/issuer-0"
+				}
+			}]
+		}))
+		.unwrap();
+
+		let http::jwt::LocalJwtConfig::Multi { providers, .. } = config.as_jwt().unwrap() else {
+			panic!("expected multi-provider JWT config");
+		};
+		assert_eq!(
+			providers[0].allowed_algorithms,
+			vec![http::jwt::JWTAlgorithm::EdDsa]
+		);
+		assert_eq!(
+			providers[0].introspection.as_ref().unwrap().credential_file,
+			PathBuf::from("/var/run/secrets/mcp-gateway/introspection/issuer-0")
+		);
 	}
 
 	#[test]
